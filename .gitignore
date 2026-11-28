@@ -19,3 +19,9 @@ __pycache__/
 .pytest_cache/
 .ipynb_checkpoints/
 report_full.html
+results/slurm/
+results/*/step_*.log
+results/*/.done/
+results/*/tabpfn/
+results/*/*.log
+data/processed_*/

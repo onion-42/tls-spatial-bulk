@@ -1,0 +1,104 @@
+"""results/model_matrix.tsv: one long table over conditions, models, heads and blocks."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from tls_model import model_matrix
+
+
+def _metrics(model_rows, rows=("all",), labels=("condition",), heads=("any", "mature")):
+    out = []
+    for r in rows:
+        for lab in labels:
+            for head in heads:
+                if lab == "sfl" and head == "any":
+                    continue
+                out.append({"split": "ood", "head": head, "block": "visium:spots", "rows": r, "labels": lab, "n": 100,
+                            "n_pos": 10, "auroc": 0.8, "auroc_lo": 0.7, "auroc_hi": 0.9, **model_rows})
+    return pd.DataFrame(out)
+
+
+def _write_condition(root, code, maturity="sfl", filter_spots=True, families=("logreg", "lgbm"), rows=("all",),
+                     labels=("condition",)):
+    res = root / "results" / code
+    res.mkdir(parents=True)
+    (res / "config.yaml").write_text(f"labels: {{maturity: {maturity}}}\nqc: {{filter_spots: {str(filter_spots).lower()}}}\n")
+    for head, metric in (("any", "auroc_spot"), ("mature", "auroc_spot"), ("three", "macro_auroc")):
+        pd.DataFrame({"candidate": ["lgbm|shap", "pca_logreg|-"], "family": ["lgbm", "pca_logreg"], metric: [0.9, 0.7],
+                      "score": [0.9, 0.7]}).to_csv(res / f"cv_stage_b_{head}.tsv", sep="\t", index=False)
+    for split in ("test", "ood"):
+        _metrics({}, rows, labels).assign(split=split).to_csv(res / f"{split}_metrics_variants.tsv", sep="\t", index=False)
+    comparison = pd.concat([_metrics({"model": "dummy", "role": "-"}, rows, labels)] +
+                           [_metrics({"model": f, "role": role}, rows, labels) for f in families for role in ("teacher", "student")])
+    comparison.to_csv(res / "tabpfn_comparison_own.tsv", sep="\t", index=False)
+    baseline = _metrics({"model": "Cabrita (TLS_SKCM)"}, rows, heads=("any",)).drop(columns="head")
+    baseline.to_csv(res / "baselines.tsv", sep="\t", index=False)
+    return res
+
+
+def test_condition_rows_cover_cv_deployed_families_and_baselines(tmp_path):
+    res = _write_condition(tmp_path, "qc_sfl")
+
+    table = model_matrix.condition_rows(res, "qc_sfl")
+
+    assert list(table.columns) == model_matrix.COLUMNS
+    assert set(table["model"]) == {"cv: lgbm|shap", "cv: pca_logreg|-", "deployed", "dummy", "logreg (teacher)",
+                                   "logreg (student)", "lgbm (teacher)", "lgbm (student)", "Cabrita (TLS_SKCM)"}
+    cv = table[table["model"] == "cv: lgbm|shap"]
+    assert set(cv["block"]) == {"cv:train_spots"} and set(cv["head"]) == {"any", "mature", "3-class"}
+    assert (table["condition"] == "qc_sfl").all()
+
+
+def test_an_sfl_condition_repeats_its_maturity_rows_under_the_sfl_label_and_a_filtered_one_under_qc_pass(tmp_path):
+    res = _write_condition(tmp_path, "qc_sfl", maturity="sfl", filter_spots=True)
+
+    table = model_matrix.condition_rows(res, "qc_sfl")
+    deployed = table[(table["model"] == "deployed") & (table["split"] == "ood")]
+
+    # the run's own labels are SFL and its rows are QC-passed: both views exist without a second evaluation
+    assert set(zip(deployed["rows"], deployed["labels"], deployed["head"])) >= {
+        ("all", "sfl", "mature"), ("qc_pass", "condition", "any"), ("qc_pass", "sfl", "mature")}
+    assert not ((deployed["labels"] == "sfl") & (deployed["head"] == "any")).any()
+
+
+def test_a_legacy_unfiltered_condition_keeps_only_what_was_evaluated(tmp_path):
+    res = _write_condition(tmp_path, "base", maturity="legacy", filter_spots=False, rows=("all", "qc_pass"),
+                           labels=("condition", "sfl"))
+
+    table = model_matrix.condition_rows(res, "base")
+    deployed = table[(table["model"] == "deployed") & (table["split"] == "ood") & (table["head"] == "mature")]
+
+    assert len(deployed) == 4 and not deployed.duplicated(["rows", "labels"]).any()
+
+
+def test_missing_model_is_named_and_can_be_allowed(tmp_path):
+    _write_condition(tmp_path, "qc", families=("logreg",))
+
+    with pytest.raises(ValueError, match=r"qc: lgbm \(student\)"):
+        model_matrix.build(tmp_path / "results", ["qc"], families=("logreg", "lgbm"))
+    table = model_matrix.build(tmp_path / "results", ["qc"], families=("logreg", "lgbm"), allow_missing=True)
+    assert "logreg (student)" in set(table["model"])
+
+
+def test_markdown_table_has_one_row_per_model_and_one_column_per_condition(tmp_path):
+    for code in ("qc", "qc_sfl"):
+        _write_condition(tmp_path, code)
+    table = model_matrix.build(tmp_path / "results", ["qc", "qc_sfl"], families=("logreg", "lgbm"))
+
+    text = model_matrix.markdown(table, head="mature", split="ood", block="visium:spots", rows="qc_pass", labels="sfl")
+
+    lines = text.splitlines()
+    assert lines[0] == "| model | qc | qc_sfl |"
+    assert "| deployed | 0.800 [0.700, 0.900] | 0.800 [0.700, 0.900] |" in lines
+    assert not any(line.startswith("| cv:") for line in lines)  # CV rows belong to their own block
+
+
+def test_markdown_marks_a_cell_without_a_number():
+    table = pd.DataFrame([{"condition": "qc", "model": "deployed", "head": "any", "split": "ood", "block": "b",
+                           "rows": "all", "labels": "condition", "n": 5, "n_pos": 1, "auroc": 0.5, "auroc_lo": np.nan,
+                           "auroc_hi": np.nan}])
+
+    text = model_matrix.markdown(table, head="any", split="ood", block="b", conditions=["base", "qc"])
+
+    assert "| deployed | — | 0.500 |" in text

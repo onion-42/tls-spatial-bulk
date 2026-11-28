@@ -29,13 +29,21 @@ def fetch(url: str, dest: Path, size: int | None = None, retries: int = 5) -> st
         return "skip"
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    cmd = ["curl", "--silent", "--show-error", "--location", "--fail", "--continue-at", "-", "--retry", str(retries),
-           "--retry-all-errors", "--retry-delay", "5", "--output", str(part), url]
-    done = subprocess.run(cmd, capture_output=True, text=True)
-    # curl exits with 33 / 36 when it cannot resume; that is only fine when the .part file already has the full size
-    is_complete = size is not None and part.exists() and part.stat().st_size == size
-    if done.returncode != 0 and not (done.returncode in (33, 36) and is_complete):
-        raise OSError(f"download failed for {url} (curl exit {done.returncode}): {done.stderr.strip()[-300:]}")
+    # One curl call per attempt: curl's own --retry starts the file over, so a server that keeps closing the
+    # connection would never let it finish. Each attempt here continues the .part file (`--continue-at -`).
+    cmd = ["curl", "--silent", "--show-error", "--location", "--fail", "--continue-at", "-", "--output", str(part), url]
+    for _ in range(retries + 1):
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        is_complete = size is not None and part.exists() and part.stat().st_size == size
+        # 33 / 36: nothing left to resume, fine only when the file already has its full size
+        if is_complete or done.returncode == 0:
+            break
+        if done.returncode in (33, 36):
+            raise OSError(f"cannot resume {url} (curl exit {done.returncode}); delete {part.name} and run again")
+        log.warning("%s: attempt stopped (curl exit %d), continuing", dest.name, done.returncode)
+    else:
+        raise OSError(f"download failed for {url} after {retries + 1} attempts (curl exit {done.returncode}): "
+                      f"{done.stderr.strip()[-300:]}")
     if size is not None and part.stat().st_size != size:
         raise OSError(f"{url}: {part.stat().st_size} bytes, expected {size}")
     part.replace(dest)

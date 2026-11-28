@@ -1,5 +1,8 @@
 """Downloads and annotation tables of the external holdout datasets."""
 
+import subprocess
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
@@ -83,3 +86,21 @@ def test_extract_rejects_an_unknown_archive_type(tmp_path):
 
     with pytest.raises(ValueError, match="unsupported archive"):
         external.extract(tmp_path / "x.rar", tmp_path / "out")
+
+
+def test_fetch_repeats_curl_until_the_file_is_complete(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(cmd, capture_output, text):
+        part = Path(cmd[cmd.index("--output") + 1])
+        calls.append(part.stat().st_size if part.exists() else 0)
+        with part.open("ab") as out:
+            out.write(b"x" * 4)  # every attempt adds 4 bytes, then the connection "drops"
+        done = len(calls) == 3
+        return subprocess.CompletedProcess(cmd, 0 if done else 56, "", "" if done else "Connection reset by peer")
+
+    monkeypatch.setattr(external.subprocess, "run", fake_run)
+
+    assert external.fetch("https://example.org/f", tmp_path / "f.bin", size=12, retries=5) == "ok"
+    assert calls == [0, 4, 8]  # each attempt continues where the previous one stopped
+    assert (tmp_path / "f.bin").stat().st_size == 12

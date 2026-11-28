@@ -37,7 +37,8 @@ def test_fetch_checks_the_expected_size(tmp_path):
         external.fetch(source.as_uri(), tmp_path / "file.bin", size=5)
 
 
-def test_fetch_reports_a_missing_source(tmp_path):
+def test_fetch_reports_a_missing_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(external, "RETRY_PAUSE", 0)
     with pytest.raises(OSError, match="download failed"):
         external.fetch((tmp_path / "absent.bin").as_uri(), tmp_path / "file.bin", retries=0)
 
@@ -100,6 +101,7 @@ def test_fetch_repeats_curl_until_the_file_is_complete(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(cmd, 0 if done else 56, "", "" if done else "Connection reset by peer")
 
     monkeypatch.setattr(external.subprocess, "run", fake_run)
+    monkeypatch.setattr(external, "RETRY_PAUSE", 0)
 
     assert external.fetch("https://example.org/f", tmp_path / "f.bin", size=12, retries=5) == "ok"
     assert calls == [0, 4, 8]  # each attempt continues where the previous one stopped

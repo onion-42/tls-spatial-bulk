@@ -9,12 +9,14 @@ from __future__ import annotations
 import logging
 import subprocess
 import tarfile
+import time
 import zipfile
 from pathlib import Path
 
 import pandas as pd
 
 ANNOTATION_COLUMNS = ("unit", "label", "source")
+RETRY_PAUSE = 30  # seconds between download attempts
 log = logging.getLogger(__name__)
 
 
@@ -40,7 +42,8 @@ def fetch(url: str, dest: Path, size: int | None = None, retries: int = 5) -> st
             break
         if done.returncode in (33, 36):
             raise OSError(f"cannot resume {url} (curl exit {done.returncode}); delete {part.name} and run again")
-        log.warning("%s: attempt stopped (curl exit %d), continuing", dest.name, done.returncode)
+        log.warning("%s: attempt stopped (curl exit %d), continuing in %d s", dest.name, done.returncode, RETRY_PAUSE)
+        time.sleep(RETRY_PAUSE)  # a server that refuses connections needs a pause, not 50 immediate retries
     else:
         raise OSError(f"download failed for {url} after {retries + 1} attempts (curl exit {done.returncode}): "
                       f"{done.stderr.strip()[-300:]}")

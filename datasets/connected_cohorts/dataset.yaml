@@ -1,0 +1,37 @@
+# The four Visium cohorts already in the project. They share one h5ad directory (data/visium/h5ad, built by
+# `uv run python -m tls_model.io_visium`), so each cohort is selected by the file-name pattern of its sections:
+# GSE175540 sections keep their bare names (ffpe_* / frozen_*), the other cohorts carry a prefix.
+# The raw per-spot label written by tls_model.io_visium is obs["label_raw"].
+qc:
+  - template: spatial_qc
+    output: 03_qc_spatial_gse175540.ipynb
+    parameters:
+      dataset: gse175540
+      h5ad_dir: data/visium/h5ad
+      pattern: "f*.h5ad"
+      label_column: label_raw
+      out_dir: results/datasets/connected_cohorts
+  - template: spatial_qc
+    output: 03_qc_spatial_usz.ipynb
+    parameters:
+      dataset: usz
+      h5ad_dir: data/visium/h5ad
+      pattern: "USZ_*.h5ad"
+      label_column: label_raw
+      out_dir: results/datasets/connected_cohorts
+  - template: spatial_qc
+    output: 03_qc_spatial_gse273952.ipynb
+    parameters:
+      dataset: gse273952
+      h5ad_dir: data/visium/h5ad
+      pattern: "GSE273952_*.h5ad"
+      label_column: label_raw
+      out_dir: results/datasets/connected_cohorts
+  - template: spatial_qc
+    output: 03_qc_spatial_gse351843.ipynb
+    parameters:
+      dataset: gse351843
+      h5ad_dir: data/visium/h5ad
+      pattern: "GSE351843_*.h5ad"
+      label_column: label_raw
+      out_dir: results/datasets/connected_cohorts

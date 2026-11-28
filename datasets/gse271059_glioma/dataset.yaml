@@ -1,0 +1,11 @@
+# GSE271059: glioma bulk RNA-seq, TLS status per sample (authors). Holdout for the head "any TLS".
+qc:
+  - template: bulk_qc
+    output: 03_qc_bulk.ipynb
+    parameters:
+      dataset: gse271059_glioma
+      counts_path: data/external/gse271059_glioma/raw/GSE271059_raw_counts.csv.gz
+      counts_kind: counts
+      metadata_path: data/external/gse271059_glioma/annotations.tsv
+      group_column: label
+      out_dir: results/datasets/gse271059_glioma

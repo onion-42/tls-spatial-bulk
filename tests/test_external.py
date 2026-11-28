@@ -1,0 +1,60 @@
+"""Downloads and annotation tables of the external holdout datasets."""
+
+import pandas as pd
+import pytest
+
+from tls_model import external
+
+
+def test_fetch_copies_once_and_then_skips(tmp_path):
+    source = tmp_path / "remote.bin"
+    source.write_bytes(b"x" * 1000)
+    dest = tmp_path / "local" / "file.bin"
+
+    assert external.fetch(source.as_uri(), dest) == "ok"
+    assert dest.read_bytes() == b"x" * 1000 and not dest.with_name("file.bin.part").exists()
+    assert external.fetch(source.as_uri(), dest) == "skip"
+
+
+def test_fetch_resumes_a_partial_file(tmp_path):
+    source = tmp_path / "remote.bin"
+    source.write_bytes(bytes(range(200)) * 5)
+    dest = tmp_path / "file.bin"
+    dest.with_name("file.bin.part").write_bytes(source.read_bytes()[:300])  # an interrupted earlier attempt
+
+    assert external.fetch(source.as_uri(), dest) == "ok"
+    assert dest.read_bytes() == source.read_bytes()
+
+
+def test_fetch_checks_the_expected_size(tmp_path):
+    source = tmp_path / "remote.bin"
+    source.write_bytes(b"abc")
+
+    with pytest.raises(OSError, match="3 bytes, expected 5"):
+        external.fetch(source.as_uri(), tmp_path / "file.bin", size=5)
+
+
+def test_fetch_reports_a_missing_source(tmp_path):
+    with pytest.raises(OSError, match="download failed"):
+        external.fetch((tmp_path / "absent.bin").as_uri(), tmp_path / "file.bin", retries=0)
+
+
+def test_annotations_need_the_three_columns_and_unique_units(tmp_path):
+    table = pd.DataFrame({"unit": ["a", "b"], "label": ["TLS", "control"], "source": ["authors"] * 2, "extra": [1, 2]})
+
+    path = external.write_annotations(tmp_path / "x" / "annotations.tsv", table)
+
+    assert pd.read_csv(path, sep="\t").columns.tolist() == ["unit", "label", "source", "extra"]
+    with pytest.raises(ValueError, match="missing column"):
+        external.write_annotations(tmp_path / "a.tsv", table.drop(columns="source"))
+    with pytest.raises(ValueError, match="duplicated unit"):
+        external.write_annotations(tmp_path / "a.tsv", pd.concat([table, table]))
+
+
+def test_file_listing_gives_sizes_relative_to_the_folder(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "a.txt").write_bytes(b"12345")
+
+    listing = external.file_listing(tmp_path)
+
+    assert listing.to_dict("records") == [{"file": "sub/a.txt", "bytes": 5}]

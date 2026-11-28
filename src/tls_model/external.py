@@ -1,0 +1,62 @@
+"""External holdout datasets (`datasets/<name>/`): resumable downloads and the annotation table layout.
+
+Data go to `data/external/<name>/` (not committed). Every dataset has one `annotations.tsv` with at least the columns
+`unit` (what the label is attached to: a spot, a section, a sample), `label` (the label as its source gives it) and
+`source` (who made it and where it is published)."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+from pathlib import Path
+
+import pandas as pd
+
+ANNOTATION_COLUMNS = ("unit", "label", "source")
+log = logging.getLogger(__name__)
+
+
+def fetch(url: str, dest: Path, size: int | None = None, retries: int = 5) -> str:
+    """Download `url` to `dest` unless it exists; returns 'skip' or 'ok'.
+
+    The transfer goes to `<dest>.part` and continues an interrupted attempt (`curl -C -`): some servers close the
+    connection in the middle of a large file. `dest` appears only through a rename after the size check, so an
+    existing `dest` is complete."""
+    dest = Path(dest)
+    if dest.exists():
+        return "skip"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    cmd = ["curl", "--silent", "--show-error", "--location", "--fail", "--continue-at", "-", "--retry", str(retries),
+           "--retry-all-errors", "--retry-delay", "5", "--output", str(part), url]
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    # curl exits with 33 / 36 when the .part file is already complete and the server has nothing left to send
+    if done.returncode != 0 and not (done.returncode in (33, 36) and part.exists()):
+        raise OSError(f"download failed for {url} (curl exit {done.returncode}): {done.stderr.strip()[-300:]}")
+    if size is not None and part.stat().st_size != size:
+        raise OSError(f"{url}: {part.stat().st_size} bytes, expected {size}")
+    part.replace(dest)
+    return "ok"
+
+
+def file_listing(folder: Path) -> pd.DataFrame:
+    """Every file under `folder` with its size, for the download notebook's record."""
+    folder = Path(folder)
+    rows = [{"file": str(path.relative_to(folder)), "bytes": path.stat().st_size}
+            for path in sorted(folder.rglob("*")) if path.is_file()]
+    return pd.DataFrame(rows, columns=["file", "bytes"])
+
+
+def write_annotations(path: Path, table: pd.DataFrame) -> Path:
+    """Write the annotation table of a dataset after checking its layout."""
+    missing = [column for column in ANNOTATION_COLUMNS if column not in table.columns]
+    if missing:
+        raise ValueError(f"annotation table: missing column(s) {missing}")
+    duplicated = table["unit"][table["unit"].duplicated()].unique().tolist()
+    if duplicated:
+        raise ValueError(f"annotation table: duplicated unit(s), e.g. {duplicated[:5]}")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rest = [column for column in table.columns if column not in ANNOTATION_COLUMNS]
+    table[[*ANNOTATION_COLUMNS, *rest]].to_csv(path, sep="\t", index=False)
+    return path

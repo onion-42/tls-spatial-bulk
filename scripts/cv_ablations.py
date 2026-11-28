@@ -114,6 +114,7 @@ def feature_table(B, names, obs, meta, cv, columns: dict[str, np.ndarray]) -> pd
 
 
 def main() -> int:
+    pipeline.use_local_tmp(ROOT)  # no temporary files outside the repository
     results = ROOT / "results"
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.FileHandler(results / "cv_ablations.log"), logging.StreamHandler(sys.stdout)])

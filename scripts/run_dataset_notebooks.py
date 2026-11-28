@@ -29,6 +29,10 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from tls_model import pipeline  # noqa: E402
+
 DATASETS_DIR = ROOT / "datasets"
 TEMPLATES_DIR = DATASETS_DIR / "_templates"
 LOG_PATH = ROOT / "results" / "dataset_notebooks.log"
@@ -157,6 +161,7 @@ def run_datasets(root: Path, dataset_dirs_: list[Path], execute, force: bool = F
 
 
 def main(argv: list[str] | None = None) -> int:
+    pipeline.use_local_tmp(ROOT)  # no temporary files outside the repository
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("datasets", nargs="*", help="dataset folder names; default: every folder in datasets/")
     parser.add_argument("--force", action="store_true", help="re-execute steps that look up to date")

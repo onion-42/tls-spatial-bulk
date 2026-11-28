@@ -365,3 +365,16 @@ def test_bulk_units_carry_penalty_labels_and_the_first_release_test_flag():
     assert units["penalty_any"].tolist() == [1.0, 0.0] and units["penalty_source"].tolist() == ["pathologist", "atlas"]
     assert units["first_release_test"].tolist() == [True, False]
     assert units["qc_pass"].all() and not units["low_depth"].any()
+
+
+def test_use_local_tmp_points_temporary_files_into_the_repository(tmp_path, monkeypatch):
+    import os
+    import tempfile
+
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    path = pipeline.use_local_tmp(tmp_path)
+
+    assert path == tmp_path / "results" / "tmp" / "123" and path.is_dir()
+    assert os.environ["TMPDIR"] == str(path) and tempfile.gettempdir() == str(path)

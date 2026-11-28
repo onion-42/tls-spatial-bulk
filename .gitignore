@@ -25,3 +25,4 @@ results/*/.done/
 results/*/tabpfn/
 results/*/*.log
 data/processed_*/
+results/tmp/

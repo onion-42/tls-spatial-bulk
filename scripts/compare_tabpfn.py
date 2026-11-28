@@ -246,6 +246,7 @@ def pilot(units, meta, cfg, variant, selectors, weights, B, names, fit_obs, own)
 
 
 def main() -> int:
+    pipeline.use_local_tmp(ROOT)  # no temporary files outside the repository
     parser = argparse.ArgumentParser(description="TabPFN / LightAutoML / PCA baseline vs dummy, logreg, lgbm on test and holdout.")
     parser.add_argument("--families", nargs="+", choices=(*FAMILIES, *EXTERNAL), default=list(DEFAULT_FAMILIES),
                         help="families to fit in this run; the tables are built from every cached family")

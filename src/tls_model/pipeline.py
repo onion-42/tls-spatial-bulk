@@ -47,6 +47,19 @@ CONFIG_ENV = "TLS_MODEL_CONFIG"  # path of the config of one condition (scripts/
 MODEL_FILE = "tls_model.pkl"
 
 
+def use_local_tmp(root: Path) -> Path:
+    """Send temporary files of this process and its children to `<root>/results/tmp/<job id>`: on a shared cluster
+    nothing should land in a node's /tmp. Returns the folder."""
+    import os
+    import tempfile
+
+    path = Path(root) / "results" / "tmp" / os.environ.get("SLURM_JOB_ID", f"pid{os.getpid()}")
+    path.mkdir(parents=True, exist_ok=True)
+    os.environ["TMPDIR"] = str(path)
+    tempfile.tempdir = str(path)
+    return path
+
+
 def config_path(root: Path = Path(".")) -> Path:
     """The config in use: the file named by the environment variable CONFIG_ENV, else <root>/config.yaml."""
     override = os.environ.get(CONFIG_ENV)

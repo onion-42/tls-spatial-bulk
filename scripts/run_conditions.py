@@ -113,6 +113,7 @@ def run_condition(code: str, steps: list[str], cfg: dict, root: Path, runner=run
 
 
 def main() -> int:
+    pipeline.use_local_tmp(ROOT)  # no temporary files outside the repository
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("conditions", nargs="*", default=list(conditions.CONDITIONS), help="condition codes (default: all)")
     parser.add_argument("--steps", nargs="+", choices=STEPS, default=list(DEFAULT_STEPS))

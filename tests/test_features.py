@@ -93,3 +93,56 @@ def test_pair_products_names_and_values():
 
     assert names == ["g:a*b", "g:a*c", "g:b*c"]
     assert values.tolist() == [[2.0, 3.0, 6.0]]
+
+
+def _hvg_section(rng, variable, failed_spike=None, n_spots=200, n_noise=60):
+    """Counts with flat Poisson noise genes plus bimodal `variable` genes; optional QC-failed spots with a spike."""
+    import anndata as ad
+    import pandas as pd
+
+    genes = ["GA", "GB", "GQ", "MT-CO1", "RPL3", "HBB", "DDX3Y"] + [f"N{i}" for i in range(n_noise)]
+    counts = rng.poisson(20, size=(n_spots, len(genes))).astype(np.float32)
+    for gene in variable:  # same mean as the noise genes (20), far larger spread
+        column = genes.index(gene)
+        counts[:, column] = 0
+        counts[::2, column] = rng.poisson(40, size=len(counts[::2]))
+    obs = pd.DataFrame({"qc_pass": True}, index=[f"s{i}" for i in range(n_spots)])
+    if failed_spike is not None:
+        obs.iloc[:20, 0] = False
+        counts[:20, genes.index(failed_spike)] += 5000
+    return ad.AnnData(X=counts, obs=obs, var=pd.DataFrame(index=genes))
+
+
+def test_robust_hvg_keeps_genes_variable_in_many_sections_only():
+    rng = np.random.default_rng(0)
+    uninformative = ["MT-CO1", "RPL3", "HBB", "DDX3Y"]
+    sections = [_hvg_section(rng, ["GA", *uninformative] + (["GB"] if i == 0 else [])) for i in range(6)]
+    sections[5] = _hvg_section(rng, uninformative)  # GA is variable in five sections of six, GB in one
+    genes = list(sections[0].var_names)
+
+    picked = features.robust_hvg(sections, genes, n_top=1, n_per_section=5)
+
+    assert picked == ["GA"]
+    wide = features.robust_hvg(sections, genes, n_top=len(genes), n_per_section=5)
+    assert not set(wide) & set(uninformative)  # MT / ribosomal / haemoglobin / chrY genes are never returned
+
+
+def test_robust_hvg_ignores_qc_failed_spots_and_non_candidate_genes():
+    rng = np.random.default_rng(1)
+    sections = [_hvg_section(rng, ["GA"], failed_spike="GQ") for _ in range(4)]
+    genes = list(sections[0].var_names)
+
+    assert features.robust_hvg(sections, genes, n_top=1, n_per_section=3) == ["GA"]
+    without_ga = [g for g in genes if g != "GA"]
+    assert "GA" not in features.robust_hvg(sections, without_ga, n_top=5, n_per_section=5)
+
+
+def test_robust_hvg_is_deterministic_and_empty_when_switched_off():
+    rng = np.random.default_rng(2)
+    sections = [_hvg_section(rng, ["GA", "GB"]) for _ in range(3)]
+    genes = list(sections[0].var_names)
+
+    first = features.robust_hvg(sections, genes, n_top=10, n_per_section=8)
+
+    assert first == features.robust_hvg(sections, genes, n_top=10, n_per_section=8)
+    assert len(first) == 10 and features.robust_hvg(sections, genes, n_top=0) == []

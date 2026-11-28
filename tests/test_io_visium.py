@@ -161,11 +161,14 @@ def test_download_jobs_cover_all_cohorts_and_archives():
     dests = {str(dest) for _, dest in jobs}
     assert "raw/gse175540/ffpe_c_2/tissue_positions_list.csv.gz" in dests
     assert "raw/gse273952/P_10/TLS_annotation.csv.gz" in dests
-    assert "raw/gse273952/P_1/TLS_annotation.csv.gz" not in dests
+    # re-annotated GSE175540 sections: only the annotation file is fetched (P_9 has none on GEO), never the matrix
+    assert "raw/gse273952/P_1/TLS_annotation.csv.gz" in dests
+    assert "raw/gse273952/P_9/TLS_annotation.csv.gz" not in dests
+    assert "raw/gse273952/P_1/filtered_feature_bc_matrix.h5" not in dests
     assert "raw/gse351843/P29_Vis_Rep2/filtered_feature_bc_matrix.h5" in dests
     assert "raw/gse351843/zenodo/pathology_annotations.zip" in dests
     assert "raw/usz/TLS_VISIUM_USZ.zip" in dests
-    assert len(jobs) == 1 + 23 * 5 + 8 * 5 + 33 * 4 + 2
+    assert len(jobs) == 1 + 23 * 5 + 8 * 5 + 33 * 4 + 2 + 10
 
 
 def test_download_skips_existing_file_without_network(tmp_path, monkeypatch):
@@ -186,6 +189,8 @@ def test_breast_h5ad_is_rebuilt_when_the_aggregate_mapping_changes(tmp_path):
     dest = tmp_path / "GSE351843_P01_Vis.h5ad"
     built = ad.AnnData(X=np.zeros((1, 1), dtype=np.float32))
     built.uns["aggregate_is_tls"] = True
+    built.uns["build_version"] = io_visium.BUILD_VERSION
+    built.uns["qc_min_genes"] = 0
     built.write_h5ad(dest)
 
     assert io_visium.needs_build(dest, "GSE351843", aggregate_is_tls=False)
@@ -217,3 +222,94 @@ def test_geo_annotation_takes_the_second_column_whatever_its_name(tmp_path):
     table = io_visium.annotation_table(section, tmp_path)
 
     assert table.iloc[:, 1].tolist() == ["NO_TLS", "TLS"]
+
+
+def _built(tmp_path, **uns):
+    import anndata as ad
+
+    dest = tmp_path / "ffpe_c_3.h5ad"
+    built = ad.AnnData(X=np.zeros((1, 1), dtype=np.float32))
+    built.uns.update(uns)
+    built.write_h5ad(dest)
+    return dest
+
+
+def test_h5ad_is_rebuilt_when_the_qc_threshold_or_the_build_version_changes(tmp_path):
+    current = _built(tmp_path, build_version=io_visium.BUILD_VERSION, qc_min_genes=200)
+
+    assert not io_visium.needs_build(current, "GSE175540", True, min_genes=200)
+    assert io_visium.needs_build(current, "GSE175540", True, min_genes=0)
+
+    old = _built(tmp_path, qc_min_genes=200)  # built before the maturity overlay existed
+    assert io_visium.needs_build(old, "GSE175540", True, min_genes=200)
+
+
+def test_reannotation_maps_gse175540_sections_to_gse273952_samples(tmp_path):
+    assert io_visium.REANNOTATED_BY["ffpe_c_3"] == "P_2" and io_visium.REANNOTATED_BY["ffpe_c_34"] == "P_14"
+    jobs = dict((str(dest), url) for url, dest in io_visium.reannotation_jobs(tmp_path))
+    assert jobs[str(tmp_path / "gse273952" / "P_2" / "TLS_annotation.csv.gz")].endswith(
+        "/GSM8440295/suppl/GSM8440295_P_2_TLS_annotation.csv.gz")
+
+
+def _write_reannotation(tmp_path, sample, text):
+    folder = tmp_path / "gse273952" / sample
+    folder.mkdir(parents=True)
+    with gzip.open(folder / "TLS_annotation.csv.gz", "wt") as handle:
+        handle.write(text)
+
+
+def test_load_reannotation_reads_the_duplicate_and_is_empty_elsewhere(tmp_path):
+    _write_reannotation(tmp_path, "P_2", "Barcode,TLS_2_cat\nB1,TLS_SFL\nB2,NO_TLS\n")
+
+    table = io_visium.load_reannotation("ffpe_c_3", tmp_path)
+
+    assert table.to_dict() == {"B1": "TLS_SFL", "B2": "NO_TLS"}
+    assert io_visium.load_reannotation("ffpe_c_2", tmp_path).empty  # not a re-annotated section
+    assert io_visium.load_reannotation("frozen_c_57", tmp_path).empty  # P_9: GEO has no annotation file
+    assert io_visium.load_reannotation("USZ_KC1", tmp_path).empty
+
+
+def _obs(raw):
+    return pd.DataFrame({"label_raw": raw}, index=[f"B{i}" for i in range(len(raw))])
+
+
+def test_maturity_columns_overlay_only_the_sfl_definition():
+    obs = _obs(["TLS", "TLS", "NO_TLS"])
+    reannotation = pd.Series({"B0": "TLS_SFL", "B1": "TLS_PFL", "B2": "TLS_SFL"})
+
+    out = io_visium.with_maturity(obs, reannotation)
+
+    assert out["tls"].tolist() == [1, 1, 0]
+    assert out["tls_mature_sfl"].tolist()[:2] == [1, 0] and np.isnan(out["tls_mature_sfl"].iloc[2])
+    assert out["tls_mature"].tolist()[:2] == [1, 0]
+    assert out["tls_mature_legacy"].isna().all()  # the old labels of these sections carry no maturity
+    assert out["label_reannotation"].tolist() == ["TLS_SFL", "TLS_PFL", "TLS_SFL"]
+    assert "tls_mature_sfl" not in obs  # input is not mutated
+
+
+def test_maturity_columns_without_reannotation_differ_only_by_definition():
+    out = io_visium.with_maturity(_obs(["TLS_PFL", "TLS_SFL", "TLS"]), pd.Series(dtype=str))
+
+    assert out["tls_mature_sfl"].tolist()[:2] == [0, 1] and out["tls_mature_legacy"].tolist()[:2] == [1, 1]
+    assert np.isnan(out["tls_mature"].iloc[2]) and out["label_reannotation"].tolist() == ["", "", ""]
+
+
+def test_reannotation_with_foreign_barcodes_is_refused():
+    import pytest
+
+    with pytest.raises(ValueError, match="barcodes"):
+        io_visium.with_maturity(_obs(["TLS", "TLS"]), pd.Series({"X1": "TLS_SFL", "X2": "TLS_SFL", "X3": "NO_TLS"}))
+
+
+def test_finish_adds_spot_qc_columns_and_records_the_threshold():
+    import anndata as ad
+    import scipy.sparse as sp
+
+    counts = sp.csr_matrix(np.array([[1, 1, 0], [5, 0, 0]], dtype=np.float32))
+    adata = ad.AnnData(X=counts, obs=pd.DataFrame(index=["B0", "B1"]), var=pd.DataFrame(index=["G1", "G2", "G3"]))
+
+    out = io_visium._finish(adata, "S", "P", "ffpe", "X", min_genes=2)
+
+    assert out.obs["n_genes"].tolist() == [2, 1] and out.obs["n_umi"].tolist() == [2.0, 5.0]
+    assert out.obs["qc_pass"].tolist() == [True, False]
+    assert out.uns["qc_min_genes"] == 2 and out.uns["build_version"] == io_visium.BUILD_VERSION

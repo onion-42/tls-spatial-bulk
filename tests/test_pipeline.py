@@ -181,6 +181,7 @@ def test_visium_units_fill_genes_missing_from_a_section_with_zeros():
 
     obs = pd.DataFrame(
         {"array_row": [0, 0, 1], "array_col": [0, 2, 1], "tls": [1, 0, 0], "tls_mature": [np.nan] * 3,
+         "tls_mature_sfl": [np.nan] * 3, "tls_mature_legacy": [np.nan] * 3, "qc_pass": [True] * 3,
          "excluded": [False] * 3, "section": "S", "patient": "P", "protocol": "ffpe", "platform": "visium_ffpe",
          "source": "GSE351843"},
         index=["b1", "b2", "b3"],
@@ -205,6 +206,7 @@ def test_bulk_and_visium_unit_blocks_concat_to_the_kept_genes_only():
                              "tls_any": [1.0], "tls_mature": [np.nan]}, index=["b"])
     bulk = ad.AnnData(X=np.ones((1, 3), dtype=np.float32), obs=bulk_obs, var=pd.DataFrame(index=["G0", "G1", "G9"]))
     obs = pd.DataFrame({"array_row": [0], "array_col": [0], "tls": [0], "tls_mature": [np.nan], "excluded": [False],
+                        "tls_mature_sfl": [np.nan], "tls_mature_legacy": [np.nan], "qc_pass": [True],
                         "section": "S", "patient": "P", "protocol": "ffpe", "platform": "visium_ffpe", "source": "X"},
                        index=["s1"])
     section = ad.AnnData(X=np.array([[2, 2]], dtype=np.float32), obs=obs, var=pd.DataFrame(index=genes))

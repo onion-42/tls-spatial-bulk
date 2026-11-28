@@ -10,6 +10,8 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sp
 
+from tls_model.qc import keep_mask
+
 K_TO_RADIUS = {1: 0, 7: 1, 19: 2}
 
 
@@ -39,6 +41,15 @@ def neighbourhood(rows: np.ndarray, cols: np.ndarray, radius: int) -> sp.csr_mat
 
 
 SECTION_COLUMNS = ("section", "patient", "protocol", "platform", "source")
+# Both maturity definitions travel with every unit, so a model trained on one can be scored on the other.
+MATURITY_COLUMNS = ("tls_mature_sfl", "tls_mature_legacy")
+
+
+def _kept_spots(section, filter_qc: bool):
+    """Section without excluded spots (lymph node, folds) and, when filtering, without QC-failed spots."""
+    obs = section.obs
+    qc_pass = obs["qc_pass"].to_numpy(dtype=bool) if "qc_pass" in obs else np.ones(len(obs), dtype=bool)
+    return section[keep_mask(obs["excluded"].to_numpy(dtype=bool), qc_pass, filter_qc)]
 
 
 def _aggregate_maturity(adjacency: sp.csr_matrix, mature: np.ndarray) -> np.ndarray:
@@ -59,23 +70,30 @@ def _pick_centres(eligible: np.ndarray, positive: np.ndarray, cap, max_positive,
     return np.sort(np.concatenate([pos, neg]))
 
 
-def build_units(section, ks=(1, 7, 19), cap=300, max_positive=150, rng=None):
+def build_units(section, ks=(1, 7, 19), cap=300, max_positive=150, rng=None, filter_qc=False,
+                mature_column="tls_mature"):
     """Training/evaluation units of one Visium section: spots, k-neighbourhood aggregates, whole section.
 
     tls = any TLS spot in the unit; tls_fraction = share of TLS spots; tls_mature as in `_aggregate_maturity`.
     `cap` limits centres per scale (all TLS-containing centres first, up to `max_positive`); None = all spots.
+    `filter_qc` removes spots with `qc_pass` False exactly like excluded spots; `qc_pass` of a unit is that of its
+    centre spot (True for the whole section). `mature_column` is the spot column behind `tls_mature`; the columns in
+    MATURITY_COLUMNS that the section carries are aggregated as well.
     Returns AnnData with summed counts in X.
     """
     import anndata as ad
     import pandas as pd
 
     rng = rng if rng is not None else np.random.default_rng(0)
-    # Excluded spots (lymph node) are removed entirely: no centres, no neighbour counts, not in the section sum.
-    section = section[~section.obs["excluded"].to_numpy(dtype=bool)]
+    # Dropped spots (excluded, QC-failed when filtering) are removed entirely: no centres, no neighbour counts,
+    # not in the section sum.
+    section = _kept_spots(section, filter_qc)
     obs = section.obs
     rows, cols = obs["array_row"].to_numpy(), obs["array_col"].to_numpy()
     tls = obs["tls"].to_numpy()
-    mature = obs["tls_mature"].to_numpy(dtype=float)
+    mature = obs[mature_column].to_numpy(dtype=float)
+    extra = {c: obs[c].to_numpy(dtype=float) for c in MATURITY_COLUMNS if c in obs}
+    qc_pass = obs["qc_pass"].to_numpy(dtype=bool) if "qc_pass" in obs else np.ones(len(obs), dtype=bool)
     eligible = np.ones(len(obs), dtype=bool)
     meta = {c: obs[c].iloc[0] for c in SECTION_COLUMNS}
     counts = sp.csr_matrix(section.X)
@@ -96,6 +114,8 @@ def build_units(section, ks=(1, 7, 19), cap=300, max_positive=150, rng=None):
                     "tls": (fraction[centres] > 0).astype(int),
                     "tls_fraction": fraction[centres],
                     "tls_mature": _aggregate_maturity(sub, mature),
+                    **{c: _aggregate_maturity(sub, values) for c, values in extra.items()},
+                    "qc_pass": qc_pass[centres],
                 }
             )
         )
@@ -107,6 +127,8 @@ def build_units(section, ks=(1, 7, 19), cap=300, max_positive=150, rng=None):
             {
                 "unit": "section", "k": len(tls), "center": "", "tls": int(tls.max() > 0),
                 "tls_fraction": tls.mean(), "tls_mature": _aggregate_maturity(whole, mature),
+                **{c: _aggregate_maturity(whole, values) for c, values in extra.items()},
+                "qc_pass": True,
             }
         )
     )
@@ -115,10 +137,10 @@ def build_units(section, ks=(1, 7, 19), cap=300, max_positive=150, rng=None):
     return ad.AnnData(X=sp.vstack(blocks).tocsr(), obs=unit_obs, var=section.var[[]].copy())
 
 
-def spot_prevalence(section) -> dict[str, int]:
-    """Natural spot counts of one section (excluded spots dropped), for prior-shift calibration."""
-    obs = section.obs[~section.obs["excluded"].to_numpy(dtype=bool)]
-    mature = obs["tls_mature"].to_numpy(dtype=float)
+def spot_prevalence(section, filter_qc: bool = False, mature_column: str = "tls_mature") -> dict[str, int]:
+    """Natural spot counts of one section (dropped spots as in `build_units`), for prior-shift calibration."""
+    obs = _kept_spots(section, filter_qc).obs
+    mature = obs[mature_column].to_numpy(dtype=float)
     return {
         "n_spots": len(obs),
         "n_tls": int(obs["tls"].sum()),

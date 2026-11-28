@@ -75,8 +75,9 @@ def test_spot_labels_new_cohorts_fridman_and_breast():
 
     assert out["tls"].tolist() == [1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0]
     assert out["tls_mature"].tolist()[:4] == [1, 0, 1, 0]
-    assert out["tls_mature"].iloc[6] == 1
-    assert out["tls_mature"].iloc[7:].isna().all()
+    # mature = secondary follicle-like only: PFL (CD23-) and CD23-negative TLS are immature
+    assert out["tls_mature"].iloc[6] == 0 and out["tls_mature"].iloc[7] == 0
+    assert out["tls_mature"].iloc[8:].isna().all()
     assert out["excluded"].tolist() == [False] * 11 + [True]
 
 
@@ -88,3 +89,67 @@ def test_spot_labels_aggregate_can_be_excluded_instead():
     assert out["tls"].tolist() == [0, 1, 0]
     assert out["excluded"].tolist() == [True, False, False]
     assert np.isnan(out["tls_mature"].iloc[0])
+
+
+def test_spot_labels_legacy_maturity_keeps_pfl_mature_and_cd23neg_unknown():
+    raw = pd.Series(["TLS_SFL", "TLS_PFL", "TLS_CD21NA_CD23neg", "TLS_immature", "MTLS", "ETLS"])
+
+    out = labels.spot_labels(raw, maturity="legacy")
+
+    assert out["tls_mature"].tolist()[:2] == [1, 1]
+    assert np.isnan(out["tls_mature"].iloc[2])
+    assert out["tls_mature"].tolist()[3:] == [0, 1, 0]
+
+
+def _old(raw):
+    return labels.spot_labels(pd.Series(raw, index=[f"b{i}" for i in range(len(raw))]))
+
+
+def test_overlay_gives_maturity_to_old_tls_spots_only():
+    old = _old(["TLS", "TLS", "TLS", "TLS", "TLS", "NO_TLS"])
+    new = pd.Series(["TLS_SFL", "TLS_immature", "TLS_CD21NA_CD23neg", "NO_TLS", "TLS_NA", "TLS_SFL"], index=old.index)
+
+    out = labels.overlay_maturity(old, new)
+
+    assert out["tls"].tolist() == [1, 1, 1, 1, 1, 0]  # head `any` is untouched
+    assert out["tls_mature"].tolist()[:3] == [1, 0, 0]
+    assert out["tls_mature"].iloc[3:].isna().all()  # NO_TLS / TLS_NA carry no maturity; old NO_TLS stays negative
+    assert out["excluded"].tolist() == old["excluded"].tolist()
+
+
+def test_overlay_pfl_is_immature_and_missing_barcodes_stay_unknown():
+    old = _old(["TLS", "TLS", "TLS"])
+    new = pd.Series(["TLS_PFL", "Folded area"], index=["b0", "b2"])  # b1 is not in the re-annotation
+
+    out = labels.overlay_maturity(old, new)
+
+    assert out["tls_mature"].iloc[0] == 0
+    assert out["tls_mature"].iloc[1:].isna().all()
+
+
+def test_overlay_never_overwrites_a_known_maturity_and_returns_a_new_table():
+    old = _old(["MTLS", "ETLS", "TLS"])
+    new = pd.Series(["TLS_immature", "TLS_SFL", "TLS_SFL"], index=old.index)
+    before = old.copy()
+
+    out = labels.overlay_maturity(old, new)
+
+    assert out["tls_mature"].tolist() == [1, 0, 1]
+    pd.testing.assert_frame_equal(old, before)  # input is not mutated
+
+
+def test_overlay_without_a_reannotation_changes_nothing():
+    old = _old(["TLS", "NO_TLS"])
+
+    out = labels.overlay_maturity(old, pd.Series(dtype=str))
+
+    pd.testing.assert_frame_equal(out, old)
+
+
+def test_overlay_rejects_unknown_reannotation_labels():
+    import pytest
+
+    old = _old(["TLS"])
+
+    with pytest.raises(ValueError, match="TLS_new_kind"):
+        labels.overlay_maturity(old, pd.Series(["TLS_new_kind"], index=old.index))

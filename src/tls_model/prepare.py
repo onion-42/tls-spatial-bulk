@@ -2,8 +2,10 @@
 aggregates.
 
 Output: <processed>/units.h5ad (X = log2 values on kept genes, obs = unit metadata) and <processed>/meta.json.
-Everything that is fitted here (gene filter, offset) uses train-split data only (Visium train sections and the
-expression of the self-distilled bulk cohorts) and no labels; holdout cohorts touch nothing.
+Everything that is fitted here (gene filter, highly variable genes, offset) uses train-split data only (Visium train
+sections and the expression of the self-distilled bulk cohorts) and no labels; holdout cohorts touch nothing.
+Spot QC (config `qc`) and the maturity definition (config `labels.maturity`) are applied here; every unit carries
+`qc_pass`, `low_depth` and both maturity definitions, so one condition can be scored on the rows of another.
 """
 
 from __future__ import annotations
@@ -16,10 +18,10 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 
-from tls_model import io_bulk, io_geomx, io_visium
-from tls_model.features import gene_filter, platform_offset
-from tls_model.labels import three_class_label
-from tls_model.pseudobulk import build_units, log2_cpm, spot_prevalence
+from tls_model import io_bulk, io_geomx, io_visium, qc
+from tls_model.features import GC_SIGNATURE, gene_filter, platform_offset, robust_hvg
+from tls_model.labels import MATURITY_DEFINITIONS, three_class_label
+from tls_model.pseudobulk import MATURITY_COLUMNS, build_units, log2_cpm, spot_prevalence
 from tls_model.splits import roles, split_bulk, split_visium
 
 log = logging.getLogger(__name__)
@@ -27,7 +29,10 @@ log = logging.getLogger(__name__)
 UNIT_COLUMNS = [
     "kind", "unit", "k", "group", "cohort", "section", "patient", "split", "role", "platform", "source",
     "label_source", "tls_any", "tls_mature", "tls_three", "tls_fraction",
+    "qc_pass", "low_depth", *MATURITY_COLUMNS,
 ]
+# Columns of units that have no spots (bulk samples, GeoMx ROIs): nothing to filter, one maturity label.
+NO_SPOT_QC = {"qc_pass": True, "low_depth": False}
 PREV_PANEL_FILE = "Model_genes.tsv"
 
 
@@ -40,15 +45,18 @@ def _private_dir(paths: dict[str, Path]) -> Path | None:
     return private if (private / io_bulk.LABELS_PRIMARY).exists() else None
 
 
-def section_table(h5ad_dir: Path) -> pd.DataFrame:
-    """One row per section from obs only (backed mode, X is not loaded)."""
+def section_table(h5ad_dir: Path, low_depth_median_umi: float = 0) -> pd.DataFrame:
+    """One row per section from obs only (backed mode, X is not loaded). `low_depth` = median UMI per spot (all
+    spots of the section, so the flag does not depend on the spot filter) below `low_depth_median_umi`."""
     rows = []
     for path in sorted(h5ad_dir.glob("*.h5ad")):
         adata = ad.read_h5ad(path, backed="r")
         obs = adata.obs
+        low_depth = "n_umi" in obs and qc.is_low_depth(obs["n_umi"].to_numpy(), low_depth_median_umi)
         rows.append({"section": obs["section"].iloc[0], "patient": obs["patient"].iloc[0],
                      "source": obs["source"].iloc[0], "protocol": obs["protocol"].iloc[0],
-                     "has_tls": int(obs["tls"].max()), "path": path, "genes": set(adata.var_names)})
+                     "has_tls": int(obs["tls"].max()), "low_depth": bool(low_depth), "path": path,
+                     "genes": set(adata.var_names)})
         adata.file.close()
     return pd.DataFrame(rows)
 
@@ -60,20 +68,37 @@ def _bulk_units(bulk: ad.AnnData, genes: list[str]) -> ad.AnnData:
             "kind": "bulk", "unit": "bulk", "k": 0, "group": obs["cohort"], "cohort": obs["cohort"], "section": "",
             "patient": obs["patient"], "split": obs["split"], "platform": "bulk", "source": obs["cohort"],
             "label_source": obs["label_source"], "tls_any": obs["tls_any"].astype(float),
-            "tls_mature": obs["tls_mature"].astype(float), "tls_fraction": np.nan,
+            "tls_mature": obs["tls_mature"].astype(float), "tls_fraction": np.nan, **NO_SPOT_QC,
+            **{c: obs["tls_mature"].astype(float) for c in MATURITY_COLUMNS},
         },
         index=obs.index,
     )
     return ad.AnnData(X=np.asarray(bulk[:, genes].X, dtype=np.float32), obs=unit_obs, var=pd.DataFrame(index=genes))
 
 
-def _visium_units(section: ad.AnnData, split: str, genes: list[str], cfg: dict, rng) -> ad.AnnData:
+def maturity_column(cfg: dict) -> str:
+    """Spot column behind `tls_mature`: config `labels.maturity` = sfl (default) or legacy."""
+    definition = cfg.get("labels", {}).get("maturity", "sfl")
+    if definition not in MATURITY_DEFINITIONS:
+        raise ValueError(f"labels.maturity must be one of {MATURITY_DEFINITIONS}, got {definition!r}")
+    return f"tls_mature_{definition}"
+
+
+def _visium_units(section: ad.AnnData, split: str, genes: list[str], cfg: dict, rng,
+                  low_depth: bool = False) -> ad.AnnData:
     """Units of one section; test / ood sections give spots (k = 1) + the whole section only."""
+    filter_qc = qc.settings(cfg).filter_spots
+    column = maturity_column(cfg)
+    missing = [c for c in (column, *(["qc_pass"] if filter_qc else [])) if c not in section.obs]
+    if missing:
+        raise ValueError(f"{section.obs['section'].iloc[0]}: columns {missing} are missing; rebuild the h5ad files "
+                         "(io_visium.build_h5ad)")
+    shared = dict(rng=rng, filter_qc=filter_qc, mature_column=column)
     if split == "train":
         units = build_units(section, ks=tuple(cfg["units"]["ks"]), cap=cfg["units"]["cap_per_scale"],
-                            max_positive=cfg["units"]["max_positive_per_scale"], rng=rng)
+                            max_positive=cfg["units"]["max_positive_per_scale"], **shared)
     else:
-        units = build_units(section, ks=(1,), cap=None, max_positive=None, rng=rng)
+        units = build_units(section, ks=(1,), cap=None, max_positive=None, **shared)
     # Genes absent from a section's probe set (possible for OOD cohorts) count as not detected: log2(0 + 1) = 0.
     gene_idx = section.var_names.get_indexer(genes)
     present = gene_idx >= 0
@@ -89,6 +114,8 @@ def _visium_units(section: ad.AnnData, split: str, genes: list[str], cfg: dict, 
             "section": obs["section"], "patient": obs["patient"], "split": split, "platform": obs["platform"],
             "source": obs["source"], "label_source": "pathologist", "tls_any": obs["tls"].astype(float),
             "tls_mature": obs["tls_mature"].astype(float), "tls_fraction": obs["tls_fraction"],
+            "qc_pass": obs["qc_pass"].astype(bool), "low_depth": bool(low_depth),
+            **{c: obs[c].astype(float) for c in MATURITY_COLUMNS},
         },
         index=obs.index,
     )
@@ -117,7 +144,8 @@ def geomx_units(rois: ad.AnnData, genes: list[str], split: str) -> tuple[ad.AnnD
             "kind": "geomx", "unit": "roi", "k": 0, "group": obs["group"], "cohort": source, "section": "",
             "patient": source + ":" + obs["patient"].astype(str), "split": split, "platform": "geomx",
             "source": source, "label_source": "pathologist", "tls_any": obs["tls"].astype(float),
-            "tls_mature": obs["tls_mature"].astype(float), "tls_fraction": np.nan,
+            "tls_mature": obs["tls_mature"].astype(float), "tls_fraction": np.nan, **NO_SPOT_QC,
+            **{c: obs["tls_mature"].astype(float) for c in MATURITY_COLUMNS},
         },
         index=obs.index,
     )
@@ -125,19 +153,30 @@ def geomx_units(rois: ad.AnnData, genes: list[str], split: str) -> tuple[ad.AnnD
     return ad.AnnData(X=values, obs=unit_obs, var=pd.DataFrame(index=genes)), coverage
 
 
-def _spot_detection(sections: pd.DataFrame, genes: list[str]) -> np.ndarray:
-    """Share of train spots with count > 0, per gene."""
+def _spot_detection(sections: pd.DataFrame, genes: list[str], filter_qc: bool = False) -> np.ndarray:
+    """Share of train spots with count > 0, per gene (QC-passed spots only when filtering)."""
     detected, n_spots = np.zeros(len(genes)), 0
     for row in sections.itertuples():
         adata = ad.read_h5ad(row.path)
+        if filter_qc:
+            adata = adata[adata.obs["qc_pass"].to_numpy(dtype=bool)]
         sub = adata[:, adata.var_names.get_indexer(genes)].X
         detected += np.asarray((sub > 0).sum(axis=0)).ravel()
         n_spots += adata.n_obs
     return detected / max(n_spots, 1)
 
 
-def _offset(sections: pd.DataFrame, raw_dir: Path, genes: list[str]) -> np.ndarray:
-    """Per-gene bulk − pseudo-bulk from the frozen GSE175540 pairs whose patients are in train."""
+def hvg_genes(sections: pd.DataFrame, genes: list[str], n_top: int, n_per_section: int = 2000) -> list[str]:
+    """Top `n_top` robust highly variable genes of the train sections (see `features.robust_hvg`); [] when off."""
+    if n_top <= 0:
+        return []
+    train = sections[sections["split"] == "train"]
+    return robust_hvg((ad.read_h5ad(path) for path in train["path"]), genes, n_top, n_per_section)
+
+
+def _offset(sections: pd.DataFrame, raw_dir: Path, genes: list[str], filter_qc: bool = False) -> np.ndarray:
+    """Per-gene bulk − pseudo-bulk from the frozen GSE175540 pairs whose patients are in train (pseudo-bulk = sum
+    over the spots that enter the units)."""
     pairs = sections[(sections["split"] == "train") & (sections["protocol"] == "frozen")]
     gse_bulk = io_visium.load_gse_bulk(raw_dir)
     pseudo = {}
@@ -145,6 +184,8 @@ def _offset(sections: pd.DataFrame, raw_dir: Path, genes: list[str]) -> np.ndarr
         adata = ad.read_h5ad(row.path)
         bulk_id = adata.obs["bulk_id"].iloc[0]
         if bulk_id and bulk_id in gse_bulk.index:
+            if filter_qc:
+                adata = adata[adata.obs["qc_pass"].to_numpy(dtype=bool)]
             total = np.asarray(adata.X.sum(axis=0))
             pseudo[bulk_id] = pd.Series(log2_cpm(total)[0], index=adata.var_names)
     if not pseudo:
@@ -168,7 +209,8 @@ def prepare_units(cfg: dict, root: Path = Path(".")) -> tuple[ad.AnnData, dict]:
     bulk = io_bulk.load_bulk(paths["bulk_public"], _private_dir(paths))
     bulk.obs["split"] = split_bulk(bulk.obs, cfg["cohorts"]["ood"], cfg["split"]["bulk_test_frac"], seed)
 
-    sections = section_table(paths["visium_h5ad"])
+    qc_cfg = qc.settings(cfg)
+    sections = section_table(paths["visium_h5ad"], qc_cfg.low_depth_median_umi)
     patients = sections.groupby("patient").agg(source=("source", "first"), has_tls=("has_tls", "max")).reset_index()
     patients["split"] = split_visium(patients, cfg["split"]["visium_test_frac"], seed,
                                      cfg["cohorts"].get("visium_ood", [])).to_numpy()
@@ -176,24 +218,34 @@ def prepare_units(cfg: dict, root: Path = Path(".")) -> tuple[ad.AnnData, dict]:
 
     # Shared genes come from the train / test sections only: an OOD cohort must not shape the feature space.
     shared = sorted(set(bulk.var_names).intersection(*sections.loc[sections["split"] != "ood", "genes"]))
-    signatures = io_bulk.load_signatures(paths["bulk_public"])
-    protected = {g for genes in signatures.values() for g in genes}
-    train_bulk = np.asarray(bulk[bulk.obs["split"] == "train", shared].X)
-    detection = _spot_detection(sections[sections["split"] == "train"], shared)
     fcfg = cfg["features"]
+    signatures = io_bulk.load_signatures(paths["bulk_public"])
+    if not fcfg.get("gc_signature", True):
+        signatures = {name: genes for name, genes in signatures.items() if name != GC_SIGNATURE}
+    signature_genes = {g for genes in signatures.values() for g in genes}
+    # Highly variable genes of the train spots enter like signature genes: past the bulk-median / top-N filter.
+    hvg = hvg_genes(sections, shared, fcfg.get("n_hvg", 0), fcfg.get("hvg_per_section", 2000))
+    protected = signature_genes | set(hvg)
+    train_bulk = np.asarray(bulk[bulk.obs["split"] == "train", shared].X)
+    detection = _spot_detection(sections[sections["split"] == "train"], shared, qc_cfg.filter_spots)
+    without_hvg = gene_filter(train_bulk, detection, shared, fcfg["n_top_variable"], signature_genes,
+                              fcfg["min_bulk_median"], fcfg["min_spot_detection"])
     genes = gene_filter(train_bulk, detection, shared, fcfg["n_top_variable"], protected,
                         fcfg["min_bulk_median"], fcfg["min_spot_detection"])
-    log.info("genes: shared=%d kept=%d (protected present=%d)", len(shared), len(genes), len(protected & set(shared)))
+    log.info("genes: shared=%d kept=%d (signature genes present=%d; hvg=%d, of them new=%d)", len(shared), len(genes),
+             len(signature_genes & set(shared)), len(hvg), len(genes) - len(without_hvg))
 
-    offset = _offset(sections, paths["visium_raw"], genes)
+    offset = _offset(sections, paths["visium_raw"], genes, qc_cfg.filter_spots)
+    column = maturity_column(cfg)
     rng = np.random.default_rng(seed)
     blocks = [_bulk_units(bulk, genes)]
     natural = {"n_spots": 0, "n_tls": 0, "n_mature_known": 0, "n_mature": 0}
     for row in sections.itertuples():
         section = ad.read_h5ad(row.path)
         if row.split == "train":
-            natural = {k: natural[k] + v for k, v in spot_prevalence(section).items()}
-        blocks.append(_visium_units(section, row.split, genes, cfg, rng))
+            prevalence = spot_prevalence(section, qc_cfg.filter_spots, column)
+            natural = {k: natural[k] + v for k, v in prevalence.items()}
+        blocks.append(_visium_units(section, row.split, genes, cfg, rng, row.low_depth))
         log.info("units %s (%s): %d", row.section, row.split, blocks[-1].n_obs)
     spot_prior = {"any": natural["n_tls"] / natural["n_spots"],
                   "mature": natural["n_mature"] / max(natural["n_mature_known"], 1)}
@@ -221,7 +273,13 @@ def prepare_units(cfg: dict, root: Path = Path(".")) -> tuple[ad.AnnData, dict]:
         "spot_prior": spot_prior,
         "geomx_coverage": geomx_coverage,
         "n_shared_genes": len(shared),
-        "sections": sections[["section", "patient", "source", "protocol", "has_tls", "split"]].to_dict("records"),
+        "hvg_genes": hvg,
+        "n_hvg_new": len(genes) - len(without_hvg),
+        "qc": {"min_genes": qc_cfg.min_genes, "low_depth_median_umi": qc_cfg.low_depth_median_umi,
+               "filter_spots": qc_cfg.filter_spots},
+        "maturity": column.removeprefix("tls_mature_"),
+        "sections": sections[["section", "patient", "source", "protocol", "has_tls", "split", "low_depth"]]
+        .to_dict("records"),
     }
     out = paths["processed"]
     out.mkdir(parents=True, exist_ok=True)

@@ -93,3 +93,63 @@ def test_log_cpm_is_library_size_normalised():
 
     assert np.allclose(out[0], out[1])
     assert np.allclose(out[0], np.log2(np.array([0.25, 0.75]) * 1e6 + 1))
+
+
+def _section_with_qc():
+    section = _section()
+    qc_pass = np.ones(section.n_obs, dtype=bool)
+    qc_pass[5] = False
+    section.obs["qc_pass"] = qc_pass
+    section.obs["tls_mature_sfl"] = section.obs["tls_mature"]
+    legacy = section.obs["tls_mature"].to_numpy(dtype=float).copy()
+    legacy[0] = 1.0  # the old definition calls this spot mature
+    section.obs["tls_mature_legacy"] = legacy
+    return section
+
+
+def test_qc_failed_spot_is_no_centre_and_adds_no_counts_when_filtering():
+    section = _section_with_qc()
+    obs = section.obs
+    adjacency = pseudobulk.neighbourhood(obs["array_row"].to_numpy(), obs["array_col"].to_numpy(), 1)
+    neighbour = int([j for j in adjacency[5].indices if j != 5 and j != len(obs) - 1][0])
+    kept = [j for j in adjacency[neighbour].indices if j != 5 and j != len(obs) - 1]
+
+    units = pseudobulk.build_units(section, ks=(1, 7), cap=None, max_positive=None, rng=np.random.default_rng(0),
+                                   filter_qc=True)
+
+    assert "b5" not in set(units.obs["center"])
+    row = units.obs.index.get_loc(f"S1:agg7:b{neighbour}")
+    assert units.X[row].sum() == len(kept) * 3
+    whole = units.obs[units.obs["unit"] == "section"].iloc[0]
+    assert units.X[units.obs_names.get_loc(whole.name)].sum() == 34 * 3  # 36 spots - excluded - QC-failed
+    assert units.obs["qc_pass"].all()
+
+
+def test_without_filtering_the_qc_failed_spot_stays_but_is_flagged():
+    units = pseudobulk.build_units(_section_with_qc(), ks=(1,), cap=None, max_positive=None,
+                                   rng=np.random.default_rng(0))
+
+    spots = units.obs[units.obs["k"] == 1].set_index("center")
+    assert len(spots) == 35 and not spots.loc["b5", "qc_pass"] and spots["qc_pass"].sum() == 34
+    assert bool(units.obs[units.obs["unit"] == "section"]["qc_pass"].iloc[0])
+
+
+def test_build_units_carries_both_maturity_definitions():
+    section = _section_with_qc()
+
+    units = pseudobulk.build_units(section, ks=(1,), cap=None, max_positive=None, rng=np.random.default_rng(0),
+                                   mature_column="tls_mature_legacy")
+
+    spots = units.obs[units.obs["k"] == 1].set_index("center")
+    assert spots.loc["b0", "tls_mature"] == 1 and spots.loc["b0", "tls_mature_legacy"] == 1
+    assert spots.loc["b0", "tls_mature_sfl"] == 0
+
+
+def test_spot_prevalence_respects_the_qc_filter_and_the_maturity_column():
+    section = _section_with_qc()
+
+    filtered = pseudobulk.spot_prevalence(section, filter_qc=True)
+    legacy = pseudobulk.spot_prevalence(section, mature_column="tls_mature_legacy")
+
+    assert filtered["n_spots"] == 34
+    assert legacy["n_mature"] == 2

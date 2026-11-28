@@ -29,7 +29,8 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from tls_model.labels import spot_labels
+from tls_model.labels import overlay_maturity, spot_labels
+from tls_model.qc import spot_qc
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +66,11 @@ GSE273952_DUPLICATES = {
     "P_6": "ffpe_c_20", "P_7": "frozen_c_23", "P_8": "ffpe_c_36", "P_9": "frozen_c_57", "P_14": "ffpe_c_34",
     "P_18": "ffpe_c_51",
 }
+# GSE175540 section -> the GSE273952 sample that re-annotates it with CD21 / CD23 maturity (same barcodes).
+REANNOTATED_BY = {old: new for new, old in GSE273952_DUPLICATES.items()}
+GSE273952_NO_ANNOTATION = frozenset({"P_9"})  # GEO serves no TLS_annotation file for this sample
+# Bump when the content of the h5ad files changes (2: both maturity definitions + spot QC columns).
+BUILD_VERSION = 2
 # GSE351843 tumour sections in GSM order (GSM10144987 + index); the 7 lymph-node sections that follow are skipped.
 BREAST_SECTION_ORDER = tuple(f"P{i:02d}_Vis" for i in range(1, 29)) + (
     "P29_Vis_Rep1", "P29_Vis_Rep2", "P30_Vis", "P31_Vis", "P32_Vis",
@@ -190,11 +196,39 @@ def download(url: str, dest: Path) -> str:
     return "ok"
 
 
+def reannotation_path(sample: str, raw_dir: Path) -> Path:
+    cohort = COHORT_BY_SOURCE["GSE273952"]
+    return raw_dir / cohort.folder / sample / cohort.files["annotation"]
+
+
+def reannotation_jobs(raw_dir: Path) -> list[tuple[str, Path]]:
+    """(url, dest) of the GSE273952 annotation file of every re-annotated GSE175540 section (matrices are not
+    fetched: they are the GSE175540 matrices)."""
+    cohort = COHORT_BY_SOURCE["GSE273952"]
+    jobs = []
+    for index, sample in enumerate(cohort.names):
+        if sample in GSE273952_DUPLICATES and sample not in GSE273952_NO_ANNOTATION:
+            gsm = f"GSM{cohort.first_gsm + index}"
+            url = GEO_SAMPLE_URL.format(gsm_dir=gsm[:-3] + "nnn", gsm=gsm, name=sample, file=cohort.files["annotation"])
+            jobs.append((url, reannotation_path(sample, raw_dir)))
+    return jobs
+
+
+def load_reannotation(section_name: str, raw_dir: Path) -> pd.Series:
+    """Barcode -> GSE273952 label for a re-annotated GSE175540 section; empty for every other section."""
+    sample = REANNOTATED_BY.get(section_name)
+    if sample is None or sample in GSE273952_NO_ANNOTATION:
+        return pd.Series(dtype=str)
+    table = pd.read_csv(reannotation_path(sample, raw_dir), dtype=str, keep_default_na=False)
+    return table.set_index(table.columns[0])[table.columns[1]]
+
+
 def download_jobs(raw_dir: Path) -> list[tuple[str, Path]]:
     jobs = [(GSE_BULK_URL, raw_dir / "gse175540" / "bulk_TPM.csv.gz")]
     for section in all_sections():
         for file, url in section_file_urls(section).items():
             jobs.append((url, section_dir(section, raw_dir) / file))
+    jobs += reannotation_jobs(raw_dir)
     jobs += [(url, raw_dir / zip_path) for url, zip_path, _ in ARCHIVES]
     return jobs
 
@@ -268,9 +302,11 @@ MIN_ANNOTATION_MATCH = 0.5
 
 
 def spot_obs(
-    barcodes: pd.Index, positions: pd.DataFrame, annotation: pd.DataFrame, aggregate_is_tls: bool = True
+    barcodes: pd.Index, positions: pd.DataFrame, annotation: pd.DataFrame, aggregate_is_tls: bool = True,
+    reannotation: pd.Series | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray]:
-    """Join positions and the annotation (barcode, <label column>) onto the matrix barcodes."""
+    """Join positions and the annotation (barcode, <label column>) onto the matrix barcodes; `reannotation`
+    (barcode -> label) adds maturity from GSE273952 (see `with_maturity`)."""
     labels = annotation.set_index(annotation.columns[0])[annotation.columns[1]]
     matched = labels.index.isin(barcodes).mean() if len(labels) else 1.0
     if matched < MIN_ANNOTATION_MATCH:
@@ -281,23 +317,47 @@ def spot_obs(
         {"array_row": pos["array_row"].to_numpy(), "array_col": pos["array_col"].to_numpy(), "label_raw": raw.to_numpy()},
         index=barcodes,
     )
-    obs = pd.concat([obs, spot_labels(obs["label_raw"], aggregate_is_tls)], axis=1)
+    obs = with_maturity(obs, pd.Series(dtype=str) if reannotation is None else reannotation, aggregate_is_tls)
     spatial = pos[["pxl_col", "pxl_row"]].to_numpy()
     return obs, spatial
 
 
-def _finish(adata: ad.AnnData, section: str, patient: str, protocol: str, source: str) -> ad.AnnData:
+def with_maturity(obs: pd.DataFrame, reannotation: pd.Series, aggregate_is_tls: bool = True) -> pd.DataFrame:
+    """Label columns for spots with a `label_raw` column (index = barcode). Returns a new table with
+
+    tls, excluded: from the section's own annotation;
+    tls_mature_sfl: mature = secondary follicle-like only, plus the GSE273952 re-annotation where there is one;
+    tls_mature_legacy: the mapping used before 2026-11, no re-annotation;
+    tls_mature: the default definition (= tls_mature_sfl); label_reannotation: the raw re-annotation label.
+    """
+    matched = reannotation.index.isin(obs.index).mean() if len(reannotation) else 1.0
+    if matched < MIN_ANNOTATION_MATCH:
+        raise ValueError(f"only {matched:.0%} of re-annotation barcodes are in the matrix barcodes; check the format")
+    sfl = overlay_maturity(spot_labels(obs["label_raw"], aggregate_is_tls), reannotation)
+    legacy = spot_labels(obs["label_raw"], aggregate_is_tls, maturity="legacy")
+    return obs.assign(
+        tls=sfl["tls"], tls_mature=sfl["tls_mature"], excluded=sfl["excluded"], tls_mature_sfl=sfl["tls_mature"],
+        tls_mature_legacy=legacy["tls_mature"],
+        label_reannotation=reannotation.reindex(obs.index).fillna("").astype(str).to_numpy(),
+    )
+
+
+def _finish(adata: ad.AnnData, section: str, patient: str, protocol: str, source: str, min_genes: int = 0) -> ad.AnnData:
     adata.var_names_make_unique()
+    adata.X = sp.csr_matrix(adata.X, dtype=np.float32)
+    spots = spot_qc(adata.X, min_genes)
     adata.obs = adata.obs.assign(
         section=section, patient=patient, protocol=protocol, source=source, unit="spot",
         platform=f"visium_{protocol}",
+        n_umi=spots["n_umi"].to_numpy(), n_genes=spots["n_genes"].to_numpy(), qc_pass=spots["qc_pass"].to_numpy(),
     )
     adata.obs_names = [f"{section}:{b}" for b in adata.obs_names]
-    adata.X = sp.csr_matrix(adata.X, dtype=np.float32)
+    adata.uns["qc_min_genes"] = int(min_genes)
+    adata.uns["build_version"] = BUILD_VERSION
     return adata
 
 
-def load_geo_section(section: Section, raw_dir: Path, aggregate_is_tls: bool = True) -> ad.AnnData:
+def load_geo_section(section: Section, raw_dir: Path, aggregate_is_tls: bool = True, min_genes: int = 0) -> ad.AnnData:
     import scanpy as sc
     from matplotlib.image import imread
 
@@ -305,7 +365,8 @@ def load_geo_section(section: Section, raw_dir: Path, aggregate_is_tls: bool = T
     folder = section_dir(section, raw_dir)
     adata = sc.read_10x_h5(folder / files["matrix"])
     positions = read_positions(folder / files["positions"])
-    obs, spatial = spot_obs(adata.obs_names, positions, annotation_table(section, raw_dir), aggregate_is_tls)
+    obs, spatial = spot_obs(adata.obs_names, positions, annotation_table(section, raw_dir), aggregate_is_tls,
+                            load_reannotation(section.name, raw_dir))
     adata.obs = obs
     adata.obsm["spatial"] = spatial
     with gzip.open(folder / files["scalefactors"], "rt") as handle:
@@ -314,12 +375,12 @@ def load_geo_section(section: Section, raw_dir: Path, aggregate_is_tls: bool = T
         image = imread(io.BytesIO(handle.read()), format="png")
     adata.uns["spatial"] = {section.section: {"images": {"lowres": image}, "scalefactors": scalefactors}}
     adata.uns["aggregate_is_tls"] = aggregate_is_tls
-    adata = _finish(adata, section.section, section.patient, section.protocol, section.source)
+    adata = _finish(adata, section.section, section.patient, section.protocol, section.source, min_genes)
     adata.obs["bulk_id"] = section.bulk_id or ""
     return adata
 
 
-def load_usz_section(name: str, raw_dir: Path) -> ad.AnnData:
+def load_usz_section(name: str, raw_dir: Path, min_genes: int = 0) -> ad.AnnData:
     """USZ (Zenodo 14620362): raw counts in X, labels in obs['manual_anno_tls']."""
     source = ad.read_h5ad(raw_dir / USZ_H5AD_DIR / f"{name}.h5ad")
     obs = pd.DataFrame(
@@ -331,10 +392,10 @@ def load_usz_section(name: str, raw_dir: Path) -> ad.AnnData:
         },
         index=source.obs_names,
     )
-    obs = pd.concat([obs, spot_labels(obs["label_raw"])], axis=1)
+    obs = with_maturity(obs, pd.Series(dtype=str))
     adata = ad.AnnData(X=source.X, obs=obs, var=pd.DataFrame(index=source.var_names))
     adata.obsm["spatial"] = np.asarray(source.obsm["spatial"])
-    adata = _finish(adata, f"USZ_{name}", f"USZ_{name}", "ffpe", "USZ")
+    adata = _finish(adata, f"USZ_{name}", f"USZ_{name}", "ffpe", "USZ", min_genes)
     adata.obs["bulk_id"] = ""
     return adata
 
@@ -342,34 +403,37 @@ def load_usz_section(name: str, raw_dir: Path) -> ad.AnnData:
 AGGREGATE_SOURCE = "GSE351843"  # the only cohort whose labels depend on `aggregate_is_tls`
 
 
-def needs_build(dest: Path, source: str, aggregate_is_tls: bool) -> bool:
-    """Missing, or a breast section built with the other `aggregate` mapping (files without the flag were built
-    with the default, True)."""
+def needs_build(dest: Path, source: str, aggregate_is_tls: bool, min_genes: int = 0) -> bool:
+    """Missing, built by an older BUILD_VERSION or with another QC threshold, or a breast section built with the
+    other `aggregate` mapping (files without the flag were built with the default, True)."""
     if not dest.exists():
         return True
-    if source != AGGREGATE_SOURCE:
-        return False
     built = ad.read_h5ad(dest, backed="r")
-    flag = bool(built.uns.get("aggregate_is_tls", True))
+    uns = dict(built.uns)
     built.file.close()
-    return flag != aggregate_is_tls
+    if uns.get("build_version") != BUILD_VERSION or int(uns.get("qc_min_genes", -1)) != int(min_genes):
+        return True
+    return source == AGGREGATE_SOURCE and bool(uns.get("aggregate_is_tls", True)) != aggregate_is_tls
 
 
-def build_h5ad(raw_dir: Path, out_dir: Path, aggregate_is_tls: bool = True) -> list[str]:
-    """One h5ad per section (idempotent, logged). Returns failed section ids."""
+def build_h5ad(raw_dir: Path, out_dir: Path, aggregate_is_tls: bool = True, min_genes: int = 0) -> list[str]:
+    """One h5ad per section (idempotent, logged). `min_genes` is the spot QC threshold behind `qc_pass`
+    (config `qc.min_genes`). Returns failed section ids."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    loaders = [(s.section, s.source, lambda s=s: load_geo_section(s, raw_dir, aggregate_is_tls)) for s in all_sections()]
-    loaders += [(f"USZ_{n}", "USZ", lambda n=n: load_usz_section(n, raw_dir)) for n in USZ_SECTIONS]
+    loaders = [(s.section, s.source, lambda s=s: load_geo_section(s, raw_dir, aggregate_is_tls, min_genes))
+               for s in all_sections()]
+    loaders += [(f"USZ_{n}", "USZ", lambda n=n: load_usz_section(n, raw_dir, min_genes)) for n in USZ_SECTIONS]
     failed = []
     for i, (name, source, load) in enumerate(loaders, 1):
         dest = out_dir / f"{name}.h5ad"
-        if not needs_build(dest, source, aggregate_is_tls):
+        if not needs_build(dest, source, aggregate_is_tls, min_genes):
             log.info("[%d/%d] SKIP %s", i, len(loaders), name)
             continue
         try:
             adata = load()
             adata.write_h5ad(dest, compression="gzip")
-            log.info("[%d/%d] OK %s spots=%d tls=%d", i, len(loaders), name, adata.n_obs, adata.obs["tls"].sum())
+            log.info("[%d/%d] OK %s spots=%d tls=%d qc_failed=%d", i, len(loaders), name, adata.n_obs,
+                     adata.obs["tls"].sum(), (~adata.obs["qc_pass"]).sum())
         except Exception:
             failed.append(name)
             log.error("[%d/%d] FAIL %s\n%s", i, len(loaders), name, traceback.format_exc())
@@ -392,6 +456,8 @@ def main() -> int:
     parser.add_argument("--h5ad", type=Path, default=Path("data/visium/h5ad"))
     parser.add_argument("--aggregate-is-tls", type=lambda v: v.lower() in ("1", "true", "yes"), default=True,
                         help="GSE351843 'aggregate' spots = immature TLS (default) or excluded")
+    parser.add_argument("--min-genes", type=int, default=0,
+                        help="spot QC threshold behind the qc_pass column (config qc.min_genes)")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
@@ -400,7 +466,7 @@ def main() -> int:
         handlers=[logging.FileHandler(args.out / "download.log"), logging.StreamHandler(sys.stdout)],
     )
     failed = download_all(args.out)
-    failed += build_h5ad(args.out, args.h5ad, args.aggregate_is_tls)
+    failed += build_h5ad(args.out, args.h5ad, args.aggregate_is_tls, args.min_genes)
     return 1 if failed else 0
 
 

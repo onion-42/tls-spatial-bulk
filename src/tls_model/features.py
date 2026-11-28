@@ -84,6 +84,41 @@ def gene_filter(
     return [genes[i] for i in sorted(keep)]
 
 
+GC_SIGNATURE = "GC_maturity"  # germinal-centre gene set in signatures.tsv; config `features.gc_signature`
+
+
+def robust_hvg(sections, genes: list[str], n_top: int = 500, n_per_section: int = 2000) -> list[str]:
+    """Genes that are highly variable across spots in many sections (label-free; pass train sections only).
+
+    Per section (AnnData with raw counts; spots with `qc_pass` False or `excluded` True are dropped): depth
+    normalisation, log1p, `scanpy.pp.highly_variable_genes` (top `n_per_section`). Genes are ranked by the number of
+    sections in which they are highly variable, ties by the summed normalised dispersion; the top `n_top` are
+    returned in rank order. Candidates are `genes` minus the uninformative ones (MT / ribosomal / haemoglobin / chrY).
+    """
+    if n_top <= 0:
+        return []
+    import scanpy as sc
+
+    candidates = [g for g in genes if not is_uninformative(g)]
+    hits, dispersion = np.zeros(len(candidates)), np.zeros(len(candidates))
+    for section in sections:
+        obs = section.obs
+        keep = np.ones(section.n_obs, dtype=bool)
+        for column, wanted in (("qc_pass", True), ("excluded", False)):
+            if column in obs:
+                keep &= obs[column].to_numpy(dtype=bool) == wanted
+        spots = section[keep, candidates].copy()
+        spots.X = spots.X.astype(np.float32)
+        sc.pp.normalize_total(spots, target_sum=1e4)
+        sc.pp.log1p(spots)
+        table = sc.pp.highly_variable_genes(spots, n_top_genes=min(n_per_section, len(candidates)), flavor="seurat",
+                                            inplace=False)
+        hits += table["highly_variable"].to_numpy(dtype=float)
+        dispersion += np.nan_to_num(table["dispersions_norm"].to_numpy(dtype=float))
+    order = np.lexsort((np.arange(len(candidates)), -dispersion, -hits))
+    return [candidates[i] for i in order[:n_top]]
+
+
 def platform_offset(bulk: pd.DataFrame, pseudobulk: pd.DataFrame, genes: list[str]) -> pd.Series:
     """Per-gene median(bulk − pseudo-bulk) over paired samples (rows = pair ids); 0 where unmeasured."""
     common = bulk.columns.intersection(pseudobulk.columns)

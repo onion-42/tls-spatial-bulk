@@ -90,3 +90,76 @@ def test_load_bulk_joins_labels_drops_excluded_and_unexpressed(tmp_path):
     assert adata["MGH1"].X.tolist() == [[5.0, 6.0]]
     assert adata.obs.loc["MGH1", "tls_any"] == 1
     assert adata.obs.loc["MGH1", "patient"] == "MGH_LUAD_DagogoJack:MGHP1"
+
+
+def _archive_rows(rows):
+    base = {"has_expression": True, "excluded": False, "maturity_status": "unknown"}
+    return pd.DataFrame([{**base, **r, "expression_id": r["sample_id"]} for r in rows])
+
+
+def _bulk_with_atlas(tmp_path):
+    public_dir = tmp_path / "bulk"
+    public_dir.mkdir()
+    primary = _archive_rows([
+        {"cohort": "TCGA-KIRC/KIRP/KICH", "sample_id": "K1", "patient_id": "K1", "method": "pathologist_HE",
+         "TLS_status": "negative"},
+        {"cohort": "TCGA-LUSC", "sample_id": "L1", "patient_id": "L1", "method": "HookNet-TLS_manual",
+         "TLS_status": "positive", "maturity_status": "immature only (LA1, no GC)"},
+    ])
+    long = pd.concat([primary, _archive_rows([
+        {"cohort": "TCGA-KIRC/KIRP/KICH", "sample_id": "K1", "patient_id": "K1", "method": "HookNet-TLS_manual",
+         "TLS_status": "positive"},
+        {"cohort": "TCGA-KIRC/KIRP/KICH", "sample_id": "K2", "patient_id": "K2", "method": "HookNet-TLS_manual",
+         "TLS_status": "positive", "maturity_status": "mature (LA2 / GC+)", "has_expression": False},
+    ])])
+    atlas = _archive_rows([
+        {"cohort": "TCGA-STAD", "sample_id": "S1", "patient_id": "S1", "method": "atlas_S7", "TLS_status": "positive"},
+        {"cohort": "TCGA-STAD", "sample_id": "S2", "patient_id": "S2", "method": "atlas_S7", "TLS_status": "negative",
+         "has_expression": False},
+        {"cohort": "TCGA-KIRC", "sample_id": "K1", "patient_id": "K1", "method": "atlas_S7", "TLS_status": "positive"},
+        {"cohort": "TCGA-KIRC", "sample_id": "K2", "patient_id": "K2", "method": "atlas_S7", "TLS_status": "positive"},
+        {"cohort": "TCGA-LUSC", "sample_id": "L1", "patient_id": "L1", "method": "atlas_S7", "TLS_status": "positive"},
+        {"cohort": "TCGA-LUSC", "sample_id": "L2", "patient_id": "L2", "method": "atlas_S7", "TLS_status": "positive"},
+    ]).assign(e_tls=[1, 0, 1, 2, 4, 1], p_tls=[0] * 6, s_tls=[1, 0, 0, 3, 0, 0])
+    primary.to_csv(public_dir / io_bulk.LABELS_PRIMARY, sep="\t", index=False)
+    long.to_csv(public_dir / io_bulk.LABELS_LONG, sep="\t", index=False)
+    atlas.to_csv(public_dir / io_bulk.LABELS_ATLAS, sep="\t", index=False)
+    return public_dir
+
+
+def test_load_labels_adds_atlas_cohort_rows_and_penalty_labels(tmp_path):
+    table = io_bulk.load_labels(_bulk_with_atlas(tmp_path)).set_index("sample_id")
+
+    # S2 has no expression; K1 keeps its pathologist row only; L2 is not a row of an atlas-row cohort
+    assert sorted(table.index) == ["K1", "K2", "L1", "S1"]
+    assert table.loc["K1", "cohort"] == "TCGA-KIRC/KIRP/KICH" and table.loc["K1", "penalty_source"] == "pathologist"
+    # K2: Xena cohort row; HookNet manual (mature) and the atlas (S-TLS) agree
+    assert table.loc["K2", ["cohort", "label_source", "penalty_source"]].tolist() == ["TCGA-KIRC", "atlas", "concordant"]
+    assert table.loc["K2", ["penalty_any", "penalty_mature"]].tolist() == [1, 1]
+    assert table.loc["S1", ["label_source", "penalty_source", "patient"]].tolist() == ["atlas", "atlas", "TCGA-STAD:S1"]
+    # L1: HookNet manual row of a project cohort, concordant with the atlas (TLS, no GC, no S-TLS)
+    assert table.loc["L1", ["penalty_source", "penalty_any", "penalty_mature"]].tolist() == ["concordant", 1, 0]
+
+
+def test_load_labels_without_an_atlas_table_is_unchanged(tmp_path):
+    public_dir = _bulk_with_atlas(tmp_path)
+    (public_dir / io_bulk.LABELS_ATLAS).unlink()
+
+    table = io_bulk.load_labels(public_dir)
+
+    assert table["sample_id"].tolist() == ["K1", "L1"] and table["penalty_source"].tolist() == ["pathologist", ""]
+
+
+def test_atlas_table_rows_are_built_in_the_archive_layout():
+    s7 = pd.DataFrame({"patient_id": ["TCGA-AA-0001", "TCGA-BB-0002", "TCGA-CC-0003"], "cancer_type": ["STAD", "KIRC", "ZZZ"],
+                       "e_tls": [2, 0, 1], "p_tls": [0, 0, 0], "s_tls": [1, 0, 0]})
+    samples = {"TCGA-STAD": {"TCGA-AA-0001-01"}, "TCGA-KIRC": {"TCGA-BB-0002"}}
+
+    rows = io_bulk.atlas_label_rows(s7, samples).set_index("patient_id")
+
+    assert rows.loc["TCGA-AA-0001", ["cohort", "expression_id", "TLS_status", "maturity_status"]].tolist() == [
+        "TCGA-STAD", "TCGA-AA-0001-01", "positive", "mature (LA2 / GC+)"]
+    assert rows.loc["TCGA-BB-0002", ["cohort", "expression_id", "TLS_status"]].tolist() == [
+        "TCGA-KIRC", "TCGA-BB-0002", "negative"]
+    assert rows.loc["TCGA-BB-0002", "has_expression"] and not rows.loc["TCGA-CC-0003", "has_expression"]
+    assert (rows["method"] == "atlas_S7").all() and rows.loc["TCGA-CC-0003", "cohort"] == "TCGA-ZZZ"

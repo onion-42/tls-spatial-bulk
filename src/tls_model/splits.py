@@ -1,7 +1,10 @@
 """Patient-grouped splits, roles, CV folds and sample weights.
 
 Bulk: OOD cohorts are locked ("ood"). Every other cohort: 80/20 by patient, stratified by TLS status;
-only patients with a pathologist label can be in test (CNN labels are train-only).
+only patients with a pathologist label, or an atlas-table row (scored apart), can be in test (CNN labels are
+train-only). The cohorts of the first release are drawn first from one shared random stream, also when one of them
+is a holdout cohort today, so their test patients never move when cohorts are added; every other cohort has its own
+stream.
 Visium: OOD sources are locked ("ood"); of the rest ~25% of patients are held out, stratified by data source
 and TLS presence.
 Roles layer on the split: train = Visium train units (gold training), distill = bulk train units of the
@@ -9,6 +12,8 @@ self-distilled cohorts (teacher pseudo-labels only), test = every test unit, hol
 """
 
 from __future__ import annotations
+
+import zlib
 
 import numpy as np
 import pandas as pd
@@ -24,22 +29,52 @@ def _stratified_pick(keys: pd.DataFrame, strata: list[str], test_frac: float, rn
     return picked
 
 
-def split_bulk(obs: pd.DataFrame, ood_cohorts, test_frac: float, seed: int) -> pd.Series:
-    rng = np.random.default_rng(seed)
-    is_ood = obs["cohort"].isin(ood_cohorts)
-    inner = obs[~is_ood]
+TEST_ELIGIBLE = ("pathologist", "atlas")  # label sources whose patients may be drawn into test
+
+
+def _eligible_patients(obs: pd.DataFrame) -> pd.DataFrame:
+    """One row per patient that may be drawn into test: patient, cohort, tls."""
     patients = (
-        inner.assign(is_path=inner["label_source"].eq("pathologist"))
+        obs.assign(can_test=obs["label_source"].isin(TEST_ELIGIBLE))
         .groupby("patient")
-        .agg(cohort=("cohort", "first"), tls=("tls_any", "max"), is_path=("is_path", "any"))
+        .agg(cohort=("cohort", "first"), tls=("tls_any", "max"), can_test=("can_test", "any"))
         .reset_index()
     )
-    eligible = patients[patients["is_path"]]
-    test_patients = _stratified_pick(eligible, ["cohort", "tls"], test_frac, rng)
+    return patients[patients["can_test"]]
+
+
+def _test_patients(obs: pd.DataFrame, ood_cohorts, test_frac: float, seed: int, first_release) -> tuple[set, set]:
+    """(test patients, test pick of the first-release cohorts incl. the ones that are OOD today)."""
+    ood = set(ood_cohorts)
+    if first_release is None:  # one shared stream over every non-OOD cohort
+        picked = _stratified_pick(_eligible_patients(obs[~obs["cohort"].isin(ood)]), ["cohort", "tls"], test_frac,
+                                  np.random.default_rng(seed))
+        return picked, picked
+    first = obs["cohort"].isin(first_release)
+    release_pick = _stratified_pick(_eligible_patients(obs[first]), ["cohort", "tls"], test_frac,
+                                    np.random.default_rng(seed))
+    picked = set(release_pick)
+    for cohort in sorted(set(obs.loc[~first, "cohort"]) - ood):
+        rng = np.random.default_rng([seed, zlib.crc32(str(cohort).encode())])
+        picked |= _stratified_pick(_eligible_patients(obs[obs["cohort"] == cohort]), ["cohort", "tls"], test_frac, rng)
+    return picked, release_pick
+
+
+def split_bulk(obs: pd.DataFrame, ood_cohorts, test_frac: float, seed: int, first_release=None) -> pd.Series:
+    """'train' / 'test' / 'ood' per sample. `first_release` (config `split.first_release`) lists the cohorts whose
+    test patients are pinned: see the module docstring. None = every non-OOD cohort shares one stream."""
+    picked, _ = _test_patients(obs, ood_cohorts, test_frac, seed, first_release)
     split = pd.Series("train", index=obs.index)
-    split[obs["patient"].isin(test_patients)] = "test"
-    split[is_ood] = "ood"
+    split[obs["patient"].isin(picked)] = "test"
+    split[obs["cohort"].isin(ood_cohorts)] = "ood"
     return split
+
+
+def first_release_test(obs: pd.DataFrame, test_frac: float, seed: int, first_release) -> pd.Series:
+    """True for the samples the first release held out as test, whatever their cohort's role is today (a model of
+    the first release may only be scored on these rows of a cohort it was distilled on)."""
+    _, release_pick = _test_patients(obs, (), test_frac, seed, first_release)
+    return obs["patient"].isin(release_pick) & obs["cohort"].isin(first_release or [])
 
 
 def split_visium(patients: pd.DataFrame, test_frac: float, seed: int, ood_sources=()) -> pd.Series:

@@ -91,3 +91,59 @@ def test_visium_split_locks_ood_sources():
     assert (split[patients["source"] != "USZ"] == "ood").all()
     assert set(split[patients["source"] == "USZ"]) == {"train", "test"}
     assert (split[patients["source"] == "USZ"] == "test").sum() == 2
+
+
+def _release_obs():
+    rows = []
+    for cohort, source in (("A", "pathologist"), ("B", "pathologist"), ("C", "pathologist"), ("NEW", "atlas"),
+                           ("NEW2", "pathologist")):
+        for i in range(40):
+            rows.append({"cohort": cohort, "patient": f"{cohort}:{i}", "tls_any": int(i % 3 == 0), "label_source": source})
+    rows += [{"cohort": "B", "patient": f"B:extra{i}", "tls_any": 1, "label_source": "cnn"} for i in range(15)]
+    return pd.DataFrame(rows, index=[f"s{i}" for i in range(len(rows))])
+
+
+def test_first_release_cohorts_keep_their_test_patients_when_cohorts_are_added_or_held_out():
+    obs = _release_obs()
+    old = obs[obs["cohort"].isin(["A", "B", "C"]) & (obs["label_source"] != "cnn")]
+    before = splits.split_bulk(old, ood_cohorts=[], test_frac=0.2, seed=0)
+
+    after = splits.split_bulk(obs, ood_cohorts=["B"], test_frac=0.2, seed=0, first_release=["A", "B", "C"])
+
+    for cohort in ("A", "C"):  # B is a holdout cohort now, but its draws still happen
+        rows = old.index[old["cohort"] == cohort]
+        assert (before[rows] == after[rows]).all()
+    assert (after[obs["cohort"] == "B"] == "ood").all()
+    assert set(after[obs["cohort"] == "NEW2"]) == {"train", "test"}
+
+
+def test_first_release_pick_is_reported_for_cohorts_that_became_holdout():
+    obs = _release_obs()
+
+    pick = splits.first_release_test(obs, test_frac=0.2, seed=0, first_release=["A", "B", "C"])
+
+    old = obs[obs["cohort"].isin(["A", "B", "C"]) & (obs["label_source"] != "cnn")]
+    before = splits.split_bulk(old, ood_cohorts=[], test_frac=0.2, seed=0)
+    assert (pick[old.index] == (before == "test")).all()
+    assert not pick[obs["cohort"].isin(["NEW", "NEW2"])].any()
+
+
+def test_atlas_labelled_cohorts_get_a_test_part_and_cnn_rows_never_do():
+    obs = _release_obs()
+
+    split = splits.split_bulk(obs, ood_cohorts=[], test_frac=0.2, seed=0, first_release=["A", "B", "C"])
+
+    share = (split[obs["cohort"] == "NEW"] == "test").mean()
+    assert 0.1 <= share <= 0.3
+    assert (split[obs["label_source"] == "cnn"] == "train").all()
+
+
+def test_an_added_cohort_does_not_move_the_split_of_another_added_cohort():
+    obs = _release_obs()
+    without_new = obs[obs["cohort"] != "NEW"]
+
+    both = splits.split_bulk(obs, ood_cohorts=[], test_frac=0.2, seed=0, first_release=["A", "B", "C"])
+    one = splits.split_bulk(without_new, ood_cohorts=[], test_frac=0.2, seed=0, first_release=["A", "B", "C"])
+
+    rows = obs.index[obs["cohort"] == "NEW2"]
+    assert (both[rows] == one[rows]).all()

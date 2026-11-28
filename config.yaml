@@ -11,15 +11,19 @@ paths:
 
 cohorts:
   # Bulk cohorts held out whole (true holdout, notebook 04 only).
-  # TCGA-BLCA / TCGA-LUSC: HookNet-TLS manual annotations (Zenodo 10614928) on the diagnostic FFPE slide, RNA from a
-  # different frozen piece -> holdout labels only, never fitted.
-  ood: [Internal_lung, CPTAC-PAAD, CPTAC-ccRCC, TCGA-BLCA, TCGA-LUSC]
+  # TCGA-BLCA: HookNet-TLS manual annotations (Zenodo 10614928) on the diagnostic FFPE slide, RNA from a different
+  # frozen piece -> holdout labels only, never fitted. TCGA-LUAD (our pathologist): holdout since 2026-11; metrics on
+  # its pathologist-labelled patients.
+  ood: [Internal_lung, CPTAC-PAAD, CPTAC-ccRCC, TCGA-BLCA, TCGA-LUAD]
   # Visium cohorts held out whole (no spot in gene filter, offset, prior or training): scored once in notebook 04.
   visium_ood: [GSE273952, GSE351843]
   # Roles on top of the patient split: Visium train sections = gold training (teacher); these bulk cohorts, train
   # split only, are self-distilled (teacher pseudo-labels, gold labels never fitted); their test split stays the
   # in-distribution bulk test. Any other non-OOD bulk cohort is an error.
-  distill: [TCGA-LUAD, TCGA-BRCA, TCGA-KIRC/KIRP/KICH, TCGA-PAAD]
+  # TCGA-STAD / TCGA-COAD / TCGA-KIRC (UCSC Xena expression, scripts/fetch_tcga_xena.py) carry no pathologist label:
+  # their rows come from the atlas table (scripts/fetch_atlas_labels.py) and their test part is scored apart
+  # (blocks `model_label:<cohort>`). TCGA-KIRC = the KIRC patients outside the archive matrix.
+  distill: [TCGA-BRCA, TCGA-KIRC/KIRP/KICH, TCGA-PAAD, TCGA-LUSC, TCGA-STAD, TCGA-COAD, TCGA-KIRC]
   # GeoMx ROI / AOI units (kind geomx, unit roi; data/private/geomx, scripts/fetch_geomx.py). geomx_train would enter
   # the gold training rows; both series are held out: GSE271255 covers only ~41 % of the model genes (CTA panel).
   geomx_train: []
@@ -31,12 +35,23 @@ labels:
   # GSE351843 `aggregate` (lymphoid aggregate without a called follicle) = immature TLS (true) or excluded (false).
   # Notebook 04 reports the other mapping as a sensitivity analysis whatever is set here.
   aggregate_is_tls: true
+  # Maturity of Visium spots: sfl = mature is a secondary follicle-like TLS (CD23+ / germinal centre) only, plus the
+  # CD21 / CD23 re-annotation of GSE273952 on the GSE175540 sections; legacy = the mapping before 2026-11.
+  maturity: sfl
+
+qc:
+  min_genes: 200              # a spot with fewer detected genes fails QC (column qc_pass)
+  low_depth_median_umi: 1000  # a section below this median UMI per spot is flagged low_depth, not removed
+  filter_spots: true          # remove QC-failed spots before units are built
 
 split:
   seed: 42
   bulk_test_frac: 0.2
   visium_test_frac: 0.25
   cv_folds: 5
+  # Cohorts of the first release: drawn first from the shared random stream (also TCGA-LUAD, a holdout cohort today),
+  # so their test patients never move when cohorts are added. Every other cohort has its own stream.
+  first_release: [TCGA-BRCA, TCGA-KIRC/KIRP/KICH, TCGA-LUAD, TCGA-PAAD]
 
 units:
   ks: [1, 7, 19]
@@ -49,6 +64,9 @@ features:
   min_spot_detection: 0.02  # share of spots with count > 0
   n_panel: 200
   n_pair_genes: 30
+  gc_signature: true        # use the germinal-centre gene set GC_maturity of signatures.tsv
+  n_hvg: 500                # robust highly variable genes of the train spots added to the genes (0 = off)
+  hvg_per_section: 2000
   variants:                 # stage A: representation × platform offset
     - {representation: rank, offset: true}
     - {representation: rank, offset: false}
@@ -66,8 +84,16 @@ models:
     - {family: enet, selector: shap}
     - {family: lgbm, selector: corr}
     - {family: lgbm, selector: shap}
+    - {family: pca_logreg, selector: null}   # baseline, comparison row only (never deployed)
+  pca_components: 50
   # Direct 3-class (no TLS / immature / mature) candidates, compared with the two-head product in the same CV.
   three_class: [{family: lgbm, selector: corr}, {family: lgbm, selector: shap}]
+
+distill:
+  # lambda of the hard-label penalty in the student loss: CE(teacher soft target) + lambda * CE(label) on the distill
+  # rows that carry a penalty label (our pathologist; HookNet-TLS and the atlas in agreement; the atlas alone for
+  # TCGA-STAD / TCGA-COAD). 0 = plain self-distillation.
+  label_penalty: 1.0
 
 ici:
   dir: data/private/ici            # one h5ad per treated study (local only)

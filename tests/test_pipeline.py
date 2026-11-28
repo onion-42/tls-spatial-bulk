@@ -333,3 +333,35 @@ def test_baseline_scores_dummy_is_constant_per_kind_and_signatures_follow_their_
     assert len(cabrita) == units.n_obs and np.isfinite(cabrita).all()
     hi = units.X[:, 1] > np.median(units.X[:, 1])  # G1 is the only varying Cabrita gene
     assert cabrita[hi].mean() > cabrita[~hi].mean()
+
+
+def test_best_candidate_never_picks_a_comparison_only_family():
+    table = pd.DataFrame({"family": ["pca_logreg", "prev_panel", "lgbm"], "selector": [None, None, "shap"],
+                          "score": [0.9, 0.8, 0.7]})
+
+    assert pipeline.best_candidate(table) == {"family": "lgbm", "selector": "shap"}
+
+
+def test_make_head_passes_the_pca_component_count():
+    meta = {"signatures": {}, "pca_components": 7}
+
+    head = pipeline.make_head({"family": "pca_logreg", "selector": None}, meta, 5, 2, 0)
+
+    assert head.pca_components == 7
+
+
+def test_bulk_units_carry_penalty_labels_and_the_first_release_test_flag():
+    from tls_model import prepare
+
+    obs = pd.DataFrame({"cohort": ["C", "C"], "patient": ["p", "q"], "split": ["train", "train"],
+                        "label_source": ["pathologist", "atlas"], "tls_any": [1.0, 0.0], "tls_mature": [1.0, np.nan],
+                        "penalty_any": [1.0, 0.0], "penalty_mature": [1.0, np.nan],
+                        "penalty_source": ["pathologist", "atlas"], "first_release_test": [True, False]},
+                       index=["a", "b"])
+    bulk = ad.AnnData(X=np.ones((2, 2), dtype=np.float32), obs=obs, var=pd.DataFrame(index=["G0", "G1"]))
+
+    units = prepare._bulk_units(bulk, ["G0", "G1"]).obs
+
+    assert units["penalty_any"].tolist() == [1.0, 0.0] and units["penalty_source"].tolist() == ["pathologist", "atlas"]
+    assert units["first_release_test"].tolist() == [True, False]
+    assert units["qc_pass"].all() and not units["low_depth"].any()

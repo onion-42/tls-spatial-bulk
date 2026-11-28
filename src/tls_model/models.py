@@ -9,6 +9,9 @@ Families:
     lgbm        LightGBM on the selected panel
     tabpfn      TabPFN (tabular foundation model, in-context learning) on the selected panel; binary heads only;
                 needs the optional dependency group `tabpfn` and a GPU for more than ~5,000 rows
+    pca_logreg  baseline: StandardScaler -> PCA -> L2 logistic regression on every gene column, no label-based
+                selection; scaler and PCA are fitted inside `fit` (so inside every CV fold); binary heads only.
+                PCA takes no row weights: the weights reach the logistic regression only
 Selection happens inside `fit`, i.e. inside every CV fold. Selectors that score columns:
     corr   weighted |correlation| of the column with the label
     shap   mean |SHAP| of an auxiliary LightGBM (whatever the family)
@@ -25,6 +28,7 @@ from __future__ import annotations
 
 import numpy as np
 from lightgbm import LGBMClassifier
+from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression, SGDClassifier
 from sklearn.metrics import roc_auc_score
 from sklearn.pipeline import make_pipeline
@@ -32,7 +36,9 @@ from sklearn.preprocessing import StandardScaler
 
 from tls_model.features import pair_products, weighted_abs_corr
 
-FAMILIES = ("signature", "prev_panel", "ktsp", "enet", "lgbm", "tabpfn")
+FAMILIES = ("signature", "prev_panel", "ktsp", "enet", "lgbm", "tabpfn", "pca_logreg")
+BINARY_ONLY = ("ktsp", "signature", "prev_panel", "tabpfn", "pca_logreg")
+PCA_COMPONENTS = 50
 # How the sample weights reach TabPFN: `native` = fit(sample_weight=w) (experimental upstream, raises when the
 # checkpoint takes no row weights); `resample` = bootstrap the fit rows with probability proportional to w.
 TABPFN_WEIGHTS = ("native", "resample")
@@ -131,6 +137,7 @@ class HeadModel:
         n_shap_rows: int = 3000,
         preselected: tuple[list[str], list[str]] | None = None,
         tabpfn_weights: str = "resample",
+        pca_components: int = PCA_COMPONENTS,
     ):
         if family not in FAMILIES:
             raise ValueError(f"unknown family {family!r}")
@@ -139,6 +146,7 @@ class HeadModel:
         if tabpfn_weights not in TABPFN_WEIGHTS:
             raise ValueError(f"tabpfn_weights must be one of {TABPFN_WEIGHTS}, got {tabpfn_weights!r}")
         self.tabpfn_weights = tabpfn_weights
+        self.pca_components = pca_components
         self.family, self.selector = family, selector
         self.n_panel, self.n_pair_genes = n_panel, n_pair_genes
         self.signature_genes = set(signature_genes)
@@ -179,6 +187,8 @@ class HeadModel:
     def _select(self, B: np.ndarray, names: list[str], y: np.ndarray, w: np.ndarray) -> list[str]:
         if self.family == "signature":
             return [n for n in names if n.startswith("sig:")]
+        if self.family == "pca_logreg":
+            return [n for n in names if n.startswith("gene:")]
         if self.family == "prev_panel":
             present = set(names)
             return [f"gene:{g}" for g in self.panel_genes if f"gene:{g}" in present]
@@ -204,7 +214,7 @@ class HeadModel:
     def fit(self, B: np.ndarray, names: list[str], y: np.ndarray, w: np.ndarray) -> "HeadModel":
         y = np.asarray(y).astype(int)
         self.n_classes = len(np.unique(y))
-        if self.n_classes > 2 and self.family in ("ktsp", "signature", "prev_panel", "tabpfn"):
+        if self.n_classes > 2 and self.family in BINARY_ONLY:
             raise ValueError(f"{self.family} is binary only; use enet or lgbm for {self.n_classes} classes")
         if self.preselected is not None:
             self.panel, self.pair_genes = list(self.preselected[0]), list(self.preselected[1])
@@ -217,6 +227,11 @@ class HeadModel:
             self.model = KTSP().fit(X, y, w)
         elif self.family == "tabpfn":
             self.model = self._fit_tabpfn(X, y, w)
+        elif self.family == "pca_logreg":
+            n_components = min(self.pca_components, X.shape[1], X.shape[0] - 1)
+            self.model = make_pipeline(StandardScaler(), PCA(n_components=n_components, random_state=self.seed),
+                                       LogisticRegression(C=1.0, max_iter=2000))
+            self.model.fit(X, y, logisticregression__sample_weight=w)
         else:
             if self.family == "signature":
                 linear = LogisticRegression(C=1.0, max_iter=2000)
@@ -243,10 +258,10 @@ class HeadModel:
         return probs if self.n_classes > 2 else probs[:, 1]
 
     def shap_values(self, B: np.ndarray, names: list[str]) -> tuple[np.ndarray, list[str], np.ndarray] | None:
-        """Per-unit SHAP values (log-odds scale) of the panel features; None for kTSP and TabPFN.
+        """Per-unit SHAP values (log-odds scale) of the panel features; None for kTSP, TabPFN and pca_logreg.
         For a multiclass head: the contributions to the last class (mature)."""
         X = self._assemble(B, names, self.panel)
-        if self.family in ("ktsp", "tabpfn"):
+        if self.family in ("ktsp", "tabpfn", "pca_logreg"):
             return None
         if self.family == "lgbm":
             return _lgbm_shap(self.model, X)[:, -1, :], list(self.panel), X

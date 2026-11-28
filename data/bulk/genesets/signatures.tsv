@@ -29,3 +29,4 @@ Th2	CHESS	0	https://docs.google.com/spreadsheets/d/1Z5q-cupmPI4-r8WpKJQWRRjTOhxt
 Checkpoint_inhibition	CHESS	0	https://docs.google.com/spreadsheets/d/1Z5q-cupmPI4-r8WpKJQWRRjTOhxtgDqbzvhSZJHwrI0/edit#gid=1763800886	VSIR HAVCR2 LAG3 TIGIT CTLA4 BTLA CD274 PDCD1 PDCD1LG2
 Plasma_cells	paper	0	https://www.nature.com/articles/ni.3154	PAX5 SPIB BCL11A ABLIM1 TLE3 HHEX
 GC_cells	paper	0	https://www.nature.com/articles/ni.3154	BCL6 BACH2 POU2AF1 PHF19 CENPS
+GC_maturity	paper	1	https://doi.org/10.32604/or.2026.077808	CD19 BCL6 AICDA MKI67 CXCL13 CD40LG IL21 CXCR5 FCER2 CR2

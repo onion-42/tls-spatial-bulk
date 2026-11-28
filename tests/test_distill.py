@@ -1,5 +1,7 @@
 """Self-distillation (teacher pseudo-labels -> student), the direct 3-class form and the leakage guard."""
 
+import dataclasses
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -202,3 +204,141 @@ def test_predict_three_in_chunks_matches_one_pass_for_both_forms():
     assert np.allclose(one, chunked)
     p_any, p_mature = pipeline.heads_from_three(one)
     assert np.allclose(p_any, 1 - one[:, 0]) and np.all((p_mature >= 0) & (p_mature <= 1))
+
+
+def _with_penalty(units, labelled_every=2):
+    """Penalty labels = the gold labels on every `labelled_every`-th distill row, none elsewhere."""
+    obs = units.obs.copy()
+    distill = pipeline.distill_rows(obs)
+    keep = distill & (np.arange(len(obs)) % labelled_every == 0)
+    obs["penalty_any"] = np.where(keep, obs["tls_any"].astype(float), np.nan)
+    obs["penalty_mature"] = np.where(keep, obs["tls_mature"].astype(float), np.nan)
+    obs["penalty_source"] = np.where(keep, "pathologist", "")
+    return obs
+
+
+@pytest.mark.parametrize("head", ["any", "mature", "three"])
+def test_zero_penalty_reproduces_the_plain_student_set_exactly(head):
+    units = _units()
+    B, _, _ = _features(units)
+    obs = _with_penalty(units)
+    pseudo = _pseudo(obs)
+
+    plain = pipeline.fit_set(B, units.obs, head, pseudo, fold=None)
+    zero = pipeline.fit_set(B, obs, head, dataclasses.replace(pseudo, label_penalty=0.0), fold=None)
+
+    for a, b in zip(plain, zero):
+        assert np.array_equal(a, b)
+
+
+def test_penalty_adds_lambda_times_the_base_weight_to_the_label_class_only():
+    units = _units()
+    B, _, _ = _features(units)
+    obs = _with_penalty(units)
+    pseudo = _pseudo(obs)
+    lam = 2.0
+    n_train, n_distill = pipeline.train_rows(obs, "any").sum(), pseudo.rows.sum()
+
+    _, y0, w0 = pipeline.fit_set(B, obs, "any", pseudo, fold=None)
+    _, y1, w1 = pipeline.fit_set(B, obs, "any", dataclasses.replace(pseudo, label_penalty=lam), fold=None)
+
+    assert np.array_equal(y0, y1) and np.array_equal(w0[:n_train], w1[:n_train])  # gold rows untouched
+    base = w0[n_train:].reshape(2, n_distill).sum(axis=0)  # soft targets sum to 1 -> the base weight
+    added = (w1[n_train:] - w0[n_train:]).reshape(2, n_distill)  # rows: class 1, class 0
+    label = obs["penalty_any"].to_numpy(dtype=float)[pseudo.rows]
+    assert np.allclose(added[0], np.where(label == 1, lam * base, 0.0))
+    assert np.allclose(added[1], np.where(label == 0, lam * base, 0.0))
+    assert np.allclose(added[:, np.isnan(label)], 0.0)  # unlabelled distill rows are unchanged
+
+
+def test_penalty_for_maturity_and_three_classes_uses_the_matching_label():
+    units = _units()
+    B, _, _ = _features(units)
+    obs = _with_penalty(units, labelled_every=1)
+    pseudo = _pseudo(obs)
+    lam = 1.0
+    penal = dataclasses.replace(pseudo, label_penalty=lam)
+    n_distill = pseudo.rows.sum()
+    base = pipeline.unit_base_weights(obs, "mature", pseudo)
+
+    _, _, w0 = pipeline.fit_set(B, obs, "mature", pseudo, fold=None)
+    _, _, w1 = pipeline.fit_set(B, obs, "mature", penal, fold=None)
+    added = (w1 - w0)[-2 * n_distill:].reshape(2, n_distill)
+    label = obs["penalty_mature"].to_numpy(dtype=float)[pseudo.rows]
+    assert np.allclose(added[0], np.where(label == 1, lam * base, 0.0))
+    assert np.allclose(added[1], np.where(label == 0, lam * base, 0.0))
+
+    _, y3, w3_0 = pipeline.fit_set(B, obs, "three", pseudo, fold=None)
+    _, _, w3_1 = pipeline.fit_set(B, obs, "three", penal, fold=None)
+    added3 = (w3_1 - w3_0)[-3 * n_distill:].reshape(3, n_distill)
+    three = pipeline.three_class_label(obs["penalty_any"], obs["penalty_mature"])[pseudo.rows]
+    for k in range(3):
+        assert np.allclose(added3[k] > 0, three == k)
+
+
+def test_penalty_without_label_columns_is_an_error():
+    units = _units()
+    B, _, _ = _features(units)
+    pseudo = dataclasses.replace(_pseudo(units.obs), label_penalty=1.0)
+
+    with pytest.raises(ValueError, match="penalty_any"):
+        pipeline.fit_set(B, units.obs, "any", pseudo, fold=None)
+
+
+def test_with_a_penalty_student_cv_predicts_distill_rows_out_of_fold():
+    units = _units()
+    B, names, meta = _features(units)
+    obs = _with_penalty(units)
+    pseudo = dataclasses.replace(_pseudo(obs), label_penalty=1.0)
+    candidate = [{"family": "enet", "selector": "corr"}]
+
+    folds = pipeline.distill_folds(obs, 3, seed=0)
+    _, oof, _ = pipeline.run_cv(B, names, obs, "any", candidate, meta, 3, 0, 5, 2, pseudo=pseudo)
+    _, oof_plain, _ = pipeline.run_cv(B, names, obs, "any", candidate, meta, 3, 0, 5, 2, pseudo=_pseudo(obs))
+
+    distill = pipeline.distill_rows(obs)
+    assert set(folds[distill]) == {0, 1, 2} and (folds[~distill] == -1).all()
+    assert obs.assign(fold=folds)[distill].groupby("patient")["fold"].nunique().max() == 1
+    p = oof["enet|corr"]
+    assert not np.isnan(p[distill]).any()  # every distill row was predicted by a model that did not fit on it
+    assert np.isnan(oof_plain["enet|corr"][distill]).all()  # without a penalty nothing changes
+
+
+def test_fit_set_drops_the_held_out_distill_rows():
+    units = _units()
+    B, _, _ = _features(units)
+    obs = _with_penalty(units)
+    pseudo = dataclasses.replace(_pseudo(obs), label_penalty=1.0)
+    held = pipeline.distill_folds(obs, 3, seed=0) == 0
+
+    X, y, w = pipeline.fit_set(B, obs, "any", pseudo, fold=0, exclude=held)
+
+    n_train = pipeline.train_rows(obs, "any").sum()
+    assert X.shape[0] == n_train + 2 * (pseudo.rows & ~held).sum()
+
+
+def test_model_label_block_scores_atlas_cohorts_apart_from_gold():
+    units = _units()
+    obs = units.obs.copy()
+    atlas = (obs["cohort"] == "C2").to_numpy()
+    obs["label_source"] = np.where(atlas, "atlas", obs["label_source"])
+    obs["penalty_any"] = np.where(atlas, obs["tls_any"].astype(float), np.nan)
+    obs["penalty_mature"] = np.where(atlas, obs["tls_mature"].astype(float), np.nan)
+    p = np.clip(obs["tls_any"].to_numpy(dtype=float) * 0.6 + 0.2, 0, 1)
+    probs = np.column_stack([1 - p, p * 0.5, p * 0.5])
+
+    table = pipeline.evaluate_split(obs, probs, "test", n_boot=20)
+
+    blocks = set(table["block"])
+    assert "model_label:C2" in blocks and "bulk:C2" not in blocks and "bulk:C1" in blocks
+    row = table[(table["block"] == "model_label:C2") & (table["head"] == "any")].iloc[0]
+    assert row["auroc"] == 1.0
+
+
+def test_holdout_cohorts_must_not_reach_fitting_or_calibration():
+    obs = _units().obs
+
+    pipeline.assert_holdout_untouched(obs, ["OOD"])
+    moved = obs.assign(role=np.where(obs["cohort"] == "OOD", "distill", obs["role"]))
+    with pytest.raises(ValueError, match="OOD"):
+        pipeline.assert_holdout_untouched(moved, ["OOD"])

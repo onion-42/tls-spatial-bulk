@@ -24,7 +24,7 @@ import yaml
 from tls_model.evaluate import binary_metrics, macro_ovr_auroc, multiclass_metrics, section_spearman
 from tls_model.features import FeatureSpace, ssgsea
 from tls_model.labels import three_class_label
-from tls_model.models import EPS, HeadModel, PlattCalibrator, auroc, three_class
+from tls_model.models import EPS, PCA_COMPONENTS, HeadModel, PlattCalibrator, auroc, three_class
 from tls_model.splits import ROLES, balanced_weights, cv_folds, roles
 
 log = logging.getLogger(__name__)
@@ -35,7 +35,11 @@ HEAD_CLASSES = {"any": (1, 0), "mature": (1, 0), "three": (0, 1, 2)}
 SHARED_SELECTION = ("enet", "lgbm", "tabpfn")  # identical in-fold selection -> computed once per fold
 FORMS = ("hierarchy", "direct")
 
-__all__ = ["roles", "ROLES"]
+COMPARISON_ONLY = ("prev_panel", "pca_logreg")  # families that are reported but never deployed
+PENALTY_COLUMNS = {"any": "penalty_any", "mature": "penalty_mature"}  # hard labels behind the distillation penalty
+MODEL_LABEL = "atlas"  # label_source of cohorts scored apart, against labels made by a model
+
+__all__ = ["roles", "ROLES", "three_class_label"]
 
 
 def load_config(path: Path = Path("config.yaml")) -> dict:
@@ -104,6 +108,7 @@ def make_head(candidate: dict, meta: dict, n_panel: int, n_pair_genes: int, seed
         candidate["family"], candidate["selector"], n_panel=n_panel, n_pair_genes=n_pair_genes,
         signature_genes=signature_genes, panel_genes=meta.get("prev_panel_genes"), seed=seed,
         preselected=preselected, tabpfn_weights=candidate.get("tabpfn_weights", "resample"),
+        pca_components=meta.get("pca_components", PCA_COMPONENTS),
     )
 
 
@@ -116,11 +121,14 @@ class PseudoLabels:
 
     by_fold[head][f] = predictions of the teacher fitted without CV fold f (used when the student is itself
     cross-validated, so the gold labels of fold f never reach its distill rows); final[head] = the full teacher.
-    Arrays run over all units (NaN outside `rows`); `three` holds (n, 3) matrices."""
+    Arrays run over all units (NaN outside `rows`); `three` holds (n, 3) matrices.
+    label_penalty = lambda of the hard-label penalty in the student loss (config `distill.label_penalty`); 0 = plain
+    self-distillation."""
 
     rows: np.ndarray
     by_fold: dict[str, np.ndarray]
     final: dict[str, np.ndarray]
+    label_penalty: float = 0.0
 
     def at(self, head: str, fold: int | None) -> np.ndarray:
         source = self.final[head] if fold is None else self.by_fold[head][fold]
@@ -142,22 +150,54 @@ def soft_targets(head: str, pseudo: PseudoLabels, fold: int | None) -> tuple[tup
     return classes, weights
 
 
+def penalty_classes(obs: pd.DataFrame, head: str) -> np.ndarray:
+    """Hard class of `head` per unit from the penalty label columns (NaN = no label)."""
+    missing = [c for c in PENALTY_COLUMNS.values() if c not in obs]
+    if missing:
+        raise ValueError(f"the label penalty needs the unit columns {missing}; rebuild the unit table (prepare)")
+    if head == "three":
+        return three_class_label(obs["penalty_any"].to_numpy(dtype=float), obs["penalty_mature"].to_numpy(dtype=float))
+    return obs[PENALTY_COLUMNS[head]].to_numpy(dtype=float)
+
+
+def _fit_rows(obs: pd.DataFrame, head: str, pseudo: PseudoLabels, exclude: np.ndarray | None):
+    """(train rows, distill rows, balanced weights of the train rows, of the distill rows) of one student fit."""
+    rows = train_rows(obs, head)
+    distill = pseudo.rows.copy()
+    if exclude is not None:
+        rows &= ~exclude
+        distill &= ~exclude
+    both = np.concatenate([np.flatnonzero(rows), np.flatnonzero(distill)])
+    w = balanced_weights(obs["kind"].to_numpy()[both], obs["group"].to_numpy()[both])
+    return rows, distill, w[: rows.sum()], w[rows.sum():]
+
+
+def unit_base_weights(obs: pd.DataFrame, head: str, pseudo: PseudoLabels, exclude: np.ndarray | None = None) -> np.ndarray:
+    """Balanced weight of every distill row in a student fit, before the soft targets split it between classes."""
+    return _fit_rows(obs, head, pseudo, exclude)[3]
+
+
 def fit_set(B: np.ndarray, obs: pd.DataFrame, head: str, pseudo: PseudoLabels | None, fold: int | None = None,
             exclude: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """(X, y, w) a head is fitted on: gold train rows, plus — with pseudo-labels — every distill row repeated once
     per class with weight = base weight × soft target (exact for the log-loss). Visium and distilled bulk get
-    equal total weight. `exclude` masks out the CV test fold."""
-    rows = train_rows(obs, head)
-    if exclude is not None:
-        rows &= ~exclude
-    y_train = obs[HEAD_LABEL[head]].to_numpy(dtype=float)[rows]
+    equal total weight. `exclude` masks out the CV test fold (train and distill rows alike).
+
+    Label penalty (`pseudo.label_penalty` = lambda > 0): the loss of a distill row with a hard label y becomes
+    CE(soft target, p) + lambda · CE(y, p). The log-loss is linear in the target, so this is the same row with
+    lambda × base weight added to the copy of class y; rows without a label are unchanged, lambda = 0 changes nothing."""
     if pseudo is None:
-        return B[rows], y_train, unit_weights(obs[rows])
-    distill = pseudo.rows
+        rows = train_rows(obs, head)
+        if exclude is not None:
+            rows &= ~exclude
+        return B[rows], obs[HEAD_LABEL[head]].to_numpy(dtype=float)[rows], unit_weights(obs[rows])
+    rows, distill, w_train, w_distill = _fit_rows(obs, head, pseudo, exclude)
+    y_train = obs[HEAD_LABEL[head]].to_numpy(dtype=float)[rows]
     classes, soft = soft_targets(head, pseudo, fold)
-    both = np.concatenate([np.flatnonzero(rows), np.flatnonzero(distill)])
-    w = balanced_weights(obs["kind"].to_numpy()[both], obs["group"].to_numpy()[both])
-    w_train, w_distill = w[: rows.sum()], w[rows.sum():]
+    soft = soft[distill[pseudo.rows]]
+    if pseudo.label_penalty:
+        label = penalty_classes(obs, head)[distill]
+        soft = soft + pseudo.label_penalty * np.column_stack([label == c for c in classes])
     X = np.vstack([B[rows]] + [B[distill]] * len(classes))
     y = np.concatenate([y_train] + [np.full(distill.sum(), c, dtype=float) for c in classes])
     w_all = np.concatenate([w_train] + [w_distill * soft[:, k] for k in range(len(classes))])
@@ -188,6 +228,18 @@ def patient_folds(obs: pd.DataFrame, n_folds: int, seed: int) -> np.ndarray:
     folds = cv_folds(patients[idx], cv_strata(obs.iloc[idx], "any"), n_folds, seed)
     by_patient = dict(zip(patients[idx], folds))
     return np.array([by_patient.get(p, -1) for p in patients])
+
+
+def distill_folds(obs: pd.DataFrame, n_folds: int, seed: int) -> np.ndarray:
+    """Patient-grouped fold id of every distill row (−1 elsewhere), stratified by cohort. With a label penalty the
+    student fits on the labels of its distill rows, so fold f also leaves the distill rows of fold f out and
+    predicts them: their calibration then rests on out-of-fold predictions."""
+    folds = np.full(len(obs), -1)
+    idx = np.flatnonzero(distill_rows(obs))
+    patients = obs["patient"].to_numpy()[idx]
+    if len(np.unique(patients)) >= n_folds >= 2:
+        folds[idx] = cv_folds(patients, obs["cohort"].astype(str).to_numpy()[idx], n_folds, seed)
+    return folds
 
 
 def _within_cohort_auroc(cohorts: np.ndarray, y: np.ndarray, p: np.ndarray) -> float:
@@ -239,6 +291,8 @@ def run_cv(B, names, obs, head, candidates, meta, n_folds, seed, n_panel, n_pair
     folds_all = patient_folds(obs, n_folds, seed)
     folds = folds_all[idx]
     n_folds = int(folds.max()) + 1
+    penalised = pseudo is not None and pseudo.label_penalty > 0
+    distill_fold = distill_folds(obs, n_folds, seed) if penalised else np.full(len(obs), -1)
     n_classes = len(HEAD_CLASSES[head])
     shape = (len(obs),) if n_classes == 2 else (len(obs), n_classes)
     selections: dict[tuple, tuple] = {}
@@ -255,7 +309,7 @@ def run_cv(B, names, obs, head, candidates, meta, n_folds, seed, n_panel, n_pair
                 continue
             # Out-of-fold predictions for every train unit of the fold, labelled for this head or not, so the heads
             # can be combined into 3-class probabilities on the same units.
-            held = folds_all == fold
+            held = (folds_all == fold) | (distill_fold == fold)
             X, y, w = fit_set(B, obs, head, pseudo, fold, exclude=held)
             key = (fold, candidate["selector"]) if candidate["family"] in SHARED_SELECTION else None
             model = make_head(candidate, meta, n_panel, n_pair_genes, seed, preselected=selections.get(key))
@@ -274,8 +328,8 @@ def run_cv(B, names, obs, head, candidates, meta, n_folds, seed, n_panel, n_pair
 
 
 def best_candidate(table: pd.DataFrame) -> dict:
-    """Best by CV score; the previous-model panel is a comparison row only."""
-    row = table[table["family"] != "prev_panel"].iloc[0]
+    """Best by CV score; the previous-model panel and the PCA baseline are comparison rows only."""
+    row = table[~table["family"].isin(COMPARISON_ONLY)].iloc[0]
     return {"family": row["family"], "selector": None if row["selector"] in (None, "-") or pd.isna(row["selector"]) else row["selector"]}
 
 
@@ -333,8 +387,9 @@ def calibration_rows(obs: pd.DataFrame, head: str) -> np.ndarray:
 
 def fit_final(B, names, obs, head, candidate, oof_p, meta, n_panel, n_pair_genes, seed, pseudo: PseudoLabels | None = None):
     """Model refit on all train rows (+ distill rows when pseudo-labels are given); Platt calibrator from
-    out-of-fold predictions on train spots and in-sample predictions on the gold distill bulk rows (+ prior shift
-    for class-enriched spot sampling). The 3-class form has no calibrator."""
+    out-of-fold predictions on train spots and on the gold distill bulk rows that `oof_p` covers (student CV with a
+    label penalty), in-sample predictions on the others (+ prior shift for class-enriched spot sampling). The
+    3-class form has no calibrator."""
     model = make_head(candidate, meta, n_panel, n_pair_genes, seed)
     X, y, w = fit_set(B, obs, head, pseudo)
     model.fit(X, names, y, w)
@@ -487,12 +542,40 @@ def evaluate_split(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int
             groups = _bootstrap_groups(block, obs, mask)
             rows.append({"split": split, "head": "3-class", "block": block,
                          **multiclass_metrics(y3[mask], three[mask], groups, n_boot)})
+    rows += _model_label_rows(obs, heads, split, n_boot)
     spots = (obs["split"] == split).to_numpy() & (obs["unit"] == "spot").to_numpy()
     if spots.any() and obs.loc[spots, "section"].nunique() > 2:
         rows.append({"split": split, "head": "any", "block": "visium:section_spearman",
                      "spearman": section_spearman(sections[spots], heads[0][1][spots],
                                                   obs["tls_any"].to_numpy(dtype=float)[spots])})
     return pd.DataFrame(rows)
+
+
+def _model_label_rows(obs: pd.DataFrame, heads, split: str, n_boot: int) -> list[dict]:
+    """Blocks `model_label:<cohort>`: cohorts whose only labels were made by a model (atlas H&E AI, or its agreement
+    with HookNet-TLS), scored against those labels and never pooled with the pathologist-labelled blocks."""
+    if not set(PENALTY_COLUMNS.values()) <= set(obs.columns):
+        return []
+    in_split = (obs["split"] == split).to_numpy() & (obs["label_source"] == MODEL_LABEL).to_numpy()
+    rows = []
+    for cohort in sorted(obs.loc[in_split, "cohort"].astype(str).unique()):
+        for head, p in heads:
+            y = obs[PENALTY_COLUMNS[head]].to_numpy(dtype=float)
+            mask = in_split & (obs["cohort"] == cohort).to_numpy() & ~np.isnan(y)
+            if mask.sum() >= 2:
+                rows.append({"split": split, "head": head, "block": f"model_label:{cohort}",
+                             **binary_metrics(y[mask], p[mask], None, n_boot)})
+    return rows
+
+
+def assert_holdout_untouched(obs: pd.DataFrame, holdout_cohorts) -> None:
+    """Every unit of a holdout cohort must have the role `holdout`: it may reach neither the gene filter, nor a fit,
+    nor the calibration (all of them read train / distill roles only). Raises ValueError otherwise."""
+    in_cohort = obs["cohort"].isin(list(holdout_cohorts)).to_numpy()
+    bad = in_cohort & (obs["role"].astype(str) != "holdout").to_numpy()
+    if bad.any():
+        found = obs.loc[bad].groupby("cohort", observed=True)["role"].agg(lambda r: sorted(set(r.astype(str)))).to_dict()
+        raise ValueError(f"{bad.sum()} unit(s) of holdout cohorts carry another role: {found}")
 
 
 def leakage_report(obs: pd.DataFrame, fit_rows: dict[str, np.ndarray], calibration: dict[str, np.ndarray]) -> pd.DataFrame:

@@ -22,17 +22,20 @@ from tls_model import io_bulk, io_geomx, io_visium, qc
 from tls_model.features import GC_SIGNATURE, gene_filter, platform_offset, robust_hvg
 from tls_model.labels import MATURITY_DEFINITIONS, three_class_label
 from tls_model.pseudobulk import MATURITY_COLUMNS, build_units, log2_cpm, spot_prevalence
-from tls_model.splits import roles, split_bulk, split_visium
+from tls_model.splits import first_release_test, roles, split_bulk, split_visium
 
 log = logging.getLogger(__name__)
 
 UNIT_COLUMNS = [
     "kind", "unit", "k", "group", "cohort", "section", "patient", "split", "role", "platform", "source",
     "label_source", "tls_any", "tls_mature", "tls_three", "tls_fraction",
-    "qc_pass", "low_depth", *MATURITY_COLUMNS,
+    "qc_pass", "low_depth", *MATURITY_COLUMNS, "penalty_any", "penalty_mature", "penalty_source",
+    "first_release_test",
 ]
 # Columns of units that have no spots (bulk samples, GeoMx ROIs): nothing to filter, one maturity label.
 NO_SPOT_QC = {"qc_pass": True, "low_depth": False}
+# Penalty labels and the first-release test flag exist for bulk samples only.
+NO_BULK_LABELS = {"penalty_any": np.nan, "penalty_mature": np.nan, "penalty_source": "", "first_release_test": False}
 PREV_PANEL_FILE = "Model_genes.tsv"
 
 
@@ -70,6 +73,7 @@ def _bulk_units(bulk: ad.AnnData, genes: list[str]) -> ad.AnnData:
             "label_source": obs["label_source"], "tls_any": obs["tls_any"].astype(float),
             "tls_mature": obs["tls_mature"].astype(float), "tls_fraction": np.nan, **NO_SPOT_QC,
             **{c: obs["tls_mature"].astype(float) for c in MATURITY_COLUMNS},
+            **{c: obs[c] if c in obs else default for c, default in NO_BULK_LABELS.items()},
         },
         index=obs.index,
     )
@@ -115,7 +119,7 @@ def _visium_units(section: ad.AnnData, split: str, genes: list[str], cfg: dict, 
             "source": obs["source"], "label_source": "pathologist", "tls_any": obs["tls"].astype(float),
             "tls_mature": obs["tls_mature"].astype(float), "tls_fraction": obs["tls_fraction"],
             "qc_pass": obs["qc_pass"].astype(bool), "low_depth": bool(low_depth),
-            **{c: obs[c].astype(float) for c in MATURITY_COLUMNS},
+            **{c: obs[c].astype(float) for c in MATURITY_COLUMNS}, **NO_BULK_LABELS,
         },
         index=obs.index,
     )
@@ -145,7 +149,7 @@ def geomx_units(rois: ad.AnnData, genes: list[str], split: str) -> tuple[ad.AnnD
             "patient": source + ":" + obs["patient"].astype(str), "split": split, "platform": "geomx",
             "source": source, "label_source": "pathologist", "tls_any": obs["tls"].astype(float),
             "tls_mature": obs["tls_mature"].astype(float), "tls_fraction": np.nan, **NO_SPOT_QC,
-            **{c: obs["tls_mature"].astype(float) for c in MATURITY_COLUMNS},
+            **{c: obs["tls_mature"].astype(float) for c in MATURITY_COLUMNS}, **NO_BULK_LABELS,
         },
         index=obs.index,
     )
@@ -207,7 +211,9 @@ def prepare_units(cfg: dict, root: Path = Path(".")) -> tuple[ad.AnnData, dict]:
     paths = _paths(cfg, root)
     seed = cfg["split"]["seed"]
     bulk = io_bulk.load_bulk(paths["bulk_public"], _private_dir(paths))
-    bulk.obs["split"] = split_bulk(bulk.obs, cfg["cohorts"]["ood"], cfg["split"]["bulk_test_frac"], seed)
+    first_release = cfg["split"].get("first_release")
+    bulk.obs["split"] = split_bulk(bulk.obs, cfg["cohorts"]["ood"], cfg["split"]["bulk_test_frac"], seed, first_release)
+    bulk.obs["first_release_test"] = first_release_test(bulk.obs, cfg["split"]["bulk_test_frac"], seed, first_release)
 
     qc_cfg = qc.settings(cfg)
     sections = section_table(paths["visium_h5ad"], qc_cfg.low_depth_median_umi)
@@ -278,6 +284,7 @@ def prepare_units(cfg: dict, root: Path = Path(".")) -> tuple[ad.AnnData, dict]:
         "qc": {"min_genes": qc_cfg.min_genes, "low_depth_median_umi": qc_cfg.low_depth_median_umi,
                "filter_spots": qc_cfg.filter_spots},
         "maturity": column.removeprefix("tls_mature_"),
+        "pca_components": cfg.get("models", {}).get("pca_components", 50),
         "sections": sections[["section", "patient", "source", "protocol", "has_tls", "split", "low_depth"]]
         .to_dict("records"),
     }

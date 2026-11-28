@@ -197,3 +197,45 @@ def test_selector_coef_ranks_by_the_linear_model_itself():
     assert len(head.panel) == 3
     assert any("A" in col and "B" in col or col in ("gene:A", "gene:B") for col in head.panel)
     assert not {"gene:E", "gene:F"} & set(head.panel)
+
+
+def test_pca_logreg_learns_from_all_gene_columns_and_returns_probabilities():
+    B, names, y, w = _toy()
+    head = models.HeadModel("pca_logreg", None, seed=0, pca_components=4)
+
+    head.fit(B[:300], names, y[:300], w[:300])
+    p = head.predict_proba(B[300:], names)
+
+    assert head.panel == [n for n in names if n.startswith("gene:")]  # no label-based selection
+    assert p.shape == (100,) and np.all((p >= 0) & (p <= 1))
+    assert models.auroc(y[300:], p) > 0.7
+
+
+def test_pca_logreg_fits_scaler_and_pca_on_the_fit_rows_only():
+    B, names, y, w = _toy()
+    head = models.HeadModel("pca_logreg", None, seed=0, pca_components=3).fit(B[:250], names, y[:250], w[:250])
+    scaler, pca = head.model[0], head.model[1]
+    components = pca.components_.copy()
+
+    head.predict_proba(B[250:] * 10 + 3, names)  # scoring other rows must not refit anything
+
+    assert scaler.n_samples_seen_ == 250 and pca.n_samples_ == 250 and pca.n_components_ == 3
+    assert np.array_equal(pca.components_, components)
+
+
+def test_pca_logreg_is_reproducible_and_binary_only():
+    B, names, y, w = _toy()
+    first = models.HeadModel("pca_logreg", None, seed=3, pca_components=4).fit(B, names, y, w).predict_proba(B, names)
+    second = models.HeadModel("pca_logreg", None, seed=3, pca_components=4).fit(B, names, y, w).predict_proba(B, names)
+
+    assert np.array_equal(first, second)
+    with pytest.raises(ValueError, match="binary only"):
+        models.HeadModel("pca_logreg", None).fit(B, names, np.arange(len(y)) % 3, w)
+
+
+def test_pca_logreg_caps_components_at_what_the_data_allow():
+    B, names, y, w = _toy(n=40)
+    head = models.HeadModel("pca_logreg", None, pca_components=50).fit(B, names, y, w)
+
+    assert head.model[1].n_components_ == 6  # six gene columns
+    assert head.shap_values(B, names) is None

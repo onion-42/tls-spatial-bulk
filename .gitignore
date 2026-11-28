@@ -1,6 +1,10 @@
 # Local-only data: Visium downloads (~3 GB) and non-public cohorts (Internal lung, MGH)
 data/visium/
 data/private/
+# Atlas labels (author-manuscript supplement, no open licence): rebuilt by scripts/fetch_atlas_labels.py
+data/bulk/labels_atlas_s7.tsv
+# External holdout datasets (datasets/<name>/01_download.ipynb)
+data/external/
 data/processed/
 models/
 results/*.log

@@ -1,0 +1,19 @@
+# Gastric cancer: GSE270678 (Visium), GSE270679 (bulk), GSE270680 (scRNA-seq); shared donors, no TLS label.
+qc:
+  - template: spatial_qc
+    output: 03_qc_spatial.ipynb
+    parameters: {dataset: gse270678_gastric, h5ad_dir: data/external/gse270678_gastric/h5ad_visium, out_dir: results/datasets/gse270678_gastric}
+  - template: bulk_qc
+    output: 03_qc_bulk.ipynb
+    parameters:
+      dataset: gse270679_gastric_bulk
+      counts_path: data/external/gse270678_gastric/bulk_counts.tsv.gz
+      counts_kind: counts
+      out_dir: results/datasets/gse270678_gastric
+  - template: scrna_qc
+    output: 03_qc_scrna.ipynb
+    parameters:
+      dataset: gse270680_gastric_scrna
+      input_glob: data/external/gse270678_gastric/h5ad_scrna/*.h5ad
+      max_cells_per_sample: 5000
+      out_dir: results/datasets/gse270678_gastric

@@ -26,6 +26,7 @@ dependencies = [
     "igraph>=0.11",
     "decontx-python>=0.3",
     "pynndescent<0.7",
+    "rdata>=0.11",
 ]
 
 [dependency-groups]

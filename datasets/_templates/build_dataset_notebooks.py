@@ -1,5 +1,5 @@
 """Write the dataset-specific notebooks (`datasets/<name>/01_download.ipynb`, `02_annotations.ipynb`) from the cell
-sources in `datasets/_templates/dataset_cells/<name>.py`, without outputs. The notebooks are then executed in place
+sources in `datasets/_templates/dataset_cells/<name>.py`, without outputs; a notebook whose cells did not change is left as it is (outputs kept). The notebooks are then executed in place
 by `scripts/run_dataset_notebooks.py`, and the executed copies are the ones kept in the repository.
 
     python datasets/_templates/build_dataset_notebooks.py [name ...]
@@ -29,6 +29,10 @@ pd.set_option("display.width", 200)
 pd.set_option("display.max_columns", 30)'''
 
 
+def _sources(notebook) -> list[tuple[str, str]]:
+    return [(cell.cell_type, cell.source) for cell in notebook.cells]
+
+
 def build(name: str) -> list[Path]:
     cells_by_notebook = runpy.run_path(str(HERE / "dataset_cells" / f"{name}.py"))["NOTEBOOKS"]
     written = []
@@ -39,6 +43,8 @@ def build(name: str) -> list[Path]:
                           for kind, text in [cells[0], ("code", SETUP), *cells[1:]]]
         nbformat.validate(notebook)
         path = DATASETS / name / f"{stem}.ipynb"
+        if path.exists() and _sources(nbformat.read(path, as_version=4)) == _sources(notebook):
+            continue  # unchanged: keep the executed copy and its outputs
         path.parent.mkdir(parents=True, exist_ok=True)
         nbformat.write(notebook, path)
         written.append(path)

@@ -32,8 +32,9 @@ def fetch(url: str, dest: Path, size: int | None = None, retries: int = 5) -> st
     cmd = ["curl", "--silent", "--show-error", "--location", "--fail", "--continue-at", "-", "--retry", str(retries),
            "--retry-all-errors", "--retry-delay", "5", "--output", str(part), url]
     done = subprocess.run(cmd, capture_output=True, text=True)
-    # curl exits with 33 / 36 when the .part file is already complete and the server has nothing left to send
-    if done.returncode != 0 and not (done.returncode in (33, 36) and part.exists()):
+    # curl exits with 33 / 36 when it cannot resume; that is only fine when the .part file already has the full size
+    is_complete = size is not None and part.exists() and part.stat().st_size == size
+    if done.returncode != 0 and not (done.returncode in (33, 36) and is_complete):
         raise OSError(f"download failed for {url} (curl exit {done.returncode}): {done.stderr.strip()[-300:]}")
     if size is not None and part.stat().st_size != size:
         raise OSError(f"{url}: {part.stat().st_size} bytes, expected {size}")

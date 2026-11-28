@@ -21,7 +21,7 @@ ARCHIVES = {"OMIX009480-02": ("scRNA-seq + TCR + BCR, CD45+ cells", 2062382427),
 
 for archive, (kind, size) in ARCHIVES.items():
     path = RAW / f"{archive}.zip"
-    print(archive, kind, "download:", external.fetch(BASE + path.name, path, size=size, retries=50),
+    print(archive, kind, "download:", external.fetch(BASE + path.name, path, size=size, retries=500),
           "| unpack:", external.extract(path, RAW / archive))'''),
     ("md", "## What was downloaded"),
     ("code", '''listing = external.file_listing(RAW)

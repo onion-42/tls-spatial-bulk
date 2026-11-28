@@ -229,8 +229,10 @@ def fit_set(B: np.ndarray, obs: pd.DataFrame, head: str, pseudo: PseudoLabels | 
     equal total weight. `exclude` masks out the CV test fold (train and distill rows alike).
 
     Label penalty (`pseudo.label_penalty` = lambda > 0): the loss of a distill row with a hard label y becomes
-    CE(soft target, p) + lambda · CE(y, p). The log-loss is linear in the target, so this is the same row with
-    lambda × base weight added to the copy of class y; rows without a label are unchanged, lambda = 0 changes nothing."""
+    [CE(soft target, p) + lambda · m · CE(y, p)] / (1 + lambda), m = total of the row's soft target (1; P(TLS) for the
+    maturity head). The log-loss is linear in the target, so this only re-splits the row's weight between its class
+    copies: the row total stays m (Visium and bulk keep their balance), lambda sets how much of it the hard label
+    gets. Rows without a label are unchanged, lambda = 0 changes nothing."""
     if pseudo is None:
         rows = train_rows(obs, head)
         if exclude is not None:
@@ -242,7 +244,12 @@ def fit_set(B: np.ndarray, obs: pd.DataFrame, head: str, pseudo: PseudoLabels | 
     soft = soft[distill[pseudo.rows]]
     if pseudo.label_penalty:
         label = penalty_classes(obs, head)[distill]
-        soft = soft + pseudo.label_penalty * np.column_stack([label == c for c in classes])
+        onehot = np.column_stack([label == c for c in classes]).astype(float)
+        lam = pseudo.label_penalty * onehot.any(axis=1)  # lambda on rows with a label, 0 elsewhere
+        # Penalised target (soft + lam * m * onehot) / (1 + lam), m = row sum of the soft target (1, or P(TLS) for the
+        # maturity head): the row keeps its total weight m, so the Visium / bulk balance and the P(TLS) scaling of
+        # the maturity target hold with the penalty on.
+        soft = (soft + lam[:, None] * soft.sum(axis=1, keepdims=True) * onehot) / (1 + lam)[:, None]
     X = np.vstack([B[rows]] + [B[distill]] * len(classes))
     y = np.concatenate([y_train] + [np.full(distill.sum(), c, dtype=float) for c in classes])
     w_all = np.concatenate([w_train] + [w_distill * soft[:, k] for k in range(len(classes))])
@@ -282,8 +289,11 @@ def distill_folds(obs: pd.DataFrame, n_folds: int, seed: int) -> np.ndarray:
     folds = np.full(len(obs), -1)
     idx = np.flatnonzero(distill_rows(obs))
     patients = obs["patient"].to_numpy()[idx]
-    if len(np.unique(patients)) >= n_folds >= 2:
-        folds[idx] = cv_folds(patients, obs["cohort"].astype(str).to_numpy()[idx], n_folds, seed)
+    if len(np.unique(patients)) < n_folds:
+        # Without folds the penalised student would see its own calibration labels in sample.
+        raise ValueError(f"{len(np.unique(patients))} distill patients, fewer than {n_folds} folds: "
+                         "the label penalty needs out-of-fold distill predictions")
+    folds[idx] = cv_folds(patients, obs["cohort"].astype(str).to_numpy()[idx], n_folds, seed)
     return folds
 
 

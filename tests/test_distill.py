@@ -231,49 +231,56 @@ def test_zero_penalty_reproduces_the_plain_student_set_exactly(head):
         assert np.array_equal(a, b)
 
 
-def test_penalty_adds_lambda_times_the_base_weight_to_the_label_class_only():
+def _expected_penalised(w0: np.ndarray, label_class: np.ndarray, lam: float) -> np.ndarray:
+    """Per distill row (columns) and class copy (rows): the plain weights w0 with the row total W kept and lam * W
+    moved onto the label class, divided by 1 + lam; rows without a label (class -1) unchanged."""
+    total = w0.sum(axis=0)
+    onehot = np.vstack([label_class == k for k in range(w0.shape[0])]).astype(float)
+    has = (label_class >= 0).astype(float)
+    return (w0 + lam * has * total * onehot) / (1 + lam * has)
+
+
+@pytest.mark.parametrize("lam", [0.5, 2.0])
+def test_penalty_keeps_each_row_total_and_moves_lambda_of_it_to_the_label_class(lam):
     units = _units()
     B, _, _ = _features(units)
     obs = _with_penalty(units)
     pseudo = _pseudo(obs)
-    lam = 2.0
     n_train, n_distill = pipeline.train_rows(obs, "any").sum(), pseudo.rows.sum()
 
     _, y0, w0 = pipeline.fit_set(B, obs, "any", pseudo, fold=None)
     _, y1, w1 = pipeline.fit_set(B, obs, "any", dataclasses.replace(pseudo, label_penalty=lam), fold=None)
 
     assert np.array_equal(y0, y1) and np.array_equal(w0[:n_train], w1[:n_train])  # gold rows untouched
-    base = w0[n_train:].reshape(2, n_distill).sum(axis=0)  # soft targets sum to 1 -> the base weight
-    added = (w1[n_train:] - w0[n_train:]).reshape(2, n_distill)  # rows: class 1, class 0
+    copies0, copies1 = w0[n_train:].reshape(2, n_distill), w1[n_train:].reshape(2, n_distill)  # rows: class 1, 0
     label = obs["penalty_any"].to_numpy(dtype=float)[pseudo.rows]
-    assert np.allclose(added[0], np.where(label == 1, lam * base, 0.0))
-    assert np.allclose(added[1], np.where(label == 0, lam * base, 0.0))
-    assert np.allclose(added[:, np.isnan(label)], 0.0)  # unlabelled distill rows are unchanged
+    label_class = np.where(np.isnan(label), -1, np.where(label == 1, 0, 1))  # copy 0 = class 1, copy 1 = class 0
+    assert np.allclose(copies1, _expected_penalised(copies0, label_class, lam))
+    assert np.allclose(copies1.sum(axis=0), copies0.sum(axis=0))  # Visium / bulk balance unchanged
+    assert np.allclose(copies1[:, np.isnan(label)], copies0[:, np.isnan(label)])
 
 
-def test_penalty_for_maturity_and_three_classes_uses_the_matching_label():
+def test_maturity_penalty_is_scaled_like_the_soft_target_and_three_classes_use_the_matching_label():
     units = _units()
     B, _, _ = _features(units)
     obs = _with_penalty(units, labelled_every=1)
     pseudo = _pseudo(obs)
-    lam = 1.0
-    penal = dataclasses.replace(pseudo, label_penalty=lam)
+    penal = dataclasses.replace(pseudo, label_penalty=1.0)
     n_distill = pseudo.rows.sum()
-    base = pipeline.unit_base_weights(obs, "mature", pseudo)
 
     _, _, w0 = pipeline.fit_set(B, obs, "mature", pseudo, fold=None)
     _, _, w1 = pipeline.fit_set(B, obs, "mature", penal, fold=None)
-    added = (w1 - w0)[-2 * n_distill:].reshape(2, n_distill)
+    copies0, copies1 = w0[-2 * n_distill:].reshape(2, n_distill), w1[-2 * n_distill:].reshape(2, n_distill)
     label = obs["penalty_mature"].to_numpy(dtype=float)[pseudo.rows]
-    assert np.allclose(added[0], np.where(label == 1, lam * base, 0.0))
-    assert np.allclose(added[1], np.where(label == 0, lam * base, 0.0))
+    label_class = np.where(np.isnan(label), -1, np.where(label == 1, 0, 1))
+    # the maturity soft target sums to P(TLS), so the hard label gets lambda * P(TLS), not lambda
+    assert np.allclose(copies1, _expected_penalised(copies0, label_class, 1.0))
 
-    _, y3, w3_0 = pipeline.fit_set(B, obs, "three", pseudo, fold=None)
+    _, _, w3_0 = pipeline.fit_set(B, obs, "three", pseudo, fold=None)
     _, _, w3_1 = pipeline.fit_set(B, obs, "three", penal, fold=None)
-    added3 = (w3_1 - w3_0)[-3 * n_distill:].reshape(3, n_distill)
+    copies3_0, copies3_1 = w3_0[-3 * n_distill:].reshape(3, n_distill), w3_1[-3 * n_distill:].reshape(3, n_distill)
     three = pipeline.three_class_label(obs["penalty_any"], obs["penalty_mature"])[pseudo.rows]
-    for k in range(3):
-        assert np.allclose(added3[k] > 0, three == k)
+    assert np.allclose(copies3_1, _expected_penalised(copies3_0, three, 1.0))
 
 
 def test_penalty_without_label_columns_is_an_error():
@@ -342,3 +349,10 @@ def test_holdout_cohorts_must_not_reach_fitting_or_calibration():
     moved = obs.assign(role=np.where(obs["cohort"] == "OOD", "distill", obs["role"]))
     with pytest.raises(ValueError, match="OOD"):
         pipeline.assert_holdout_untouched(moved, ["OOD"])
+
+
+def test_distill_folds_refuse_too_few_patients_instead_of_silently_skipping_the_holdout():
+    obs = pd.DataFrame({"role": ["distill", "distill", "train"], "patient": ["a", "a", "b"], "cohort": ["X", "X", ""]})
+
+    with pytest.raises(ValueError, match="distill patients"):
+        pipeline.distill_folds(obs, 3, seed=0)

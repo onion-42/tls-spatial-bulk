@@ -100,7 +100,10 @@ def condition_rows(res: Path, code: str) -> pd.DataFrame:
         frames.append(_metric_rows(baselines, baselines["model"].to_numpy()))
     if (res / SAVED).exists():
         frames.append(_metric_rows(pd.read_csv(res / SAVED, sep="\t"), "saved_v1"))
-    table = pd.concat([f for f in frames if len(f)], ignore_index=True)
+    frames = [f for f in frames if len(f)]
+    if not frames:  # the folder exists (config written) but no step has produced a table yet
+        return pd.DataFrame(columns=COLUMNS)
+    table = pd.concat(frames, ignore_index=True)
     table = _comparable_views(table, (cfg.get("labels") or {}).get("maturity", ""), bool((cfg.get("qc") or {}).get("filter_spots")))
     table.insert(0, "condition", code)
     return table[COLUMNS]

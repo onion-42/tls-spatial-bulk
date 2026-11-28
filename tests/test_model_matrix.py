@@ -124,3 +124,11 @@ def test_wide_gives_the_same_cells_as_the_markdown_table_as_a_frame():
 def test_views_name_existing_heads_and_splits():
     assert {view[1] for view in model_matrix.VIEWS} <= {"any", "mature", "three"}
     assert {view[2] for view in model_matrix.VIEWS} <= {"cv", "test", "ood"}
+
+
+def test_a_condition_folder_without_result_files_gives_no_rows(tmp_path):
+    (tmp_path / "results" / "qc").mkdir(parents=True)
+
+    rows = model_matrix.condition_rows(tmp_path / "results" / "qc", "qc")
+
+    assert len(rows) == 0

@@ -28,6 +28,7 @@ def source_tables(long: pd.DataFrame, atlas: pd.DataFrame | None) -> tuple[pd.Da
     mature = rows.assign(value=rows["maturity_status"].map(MATURITY)).pivot_table(
         index=key, columns="method", values="value", aggfunc="max", dropna=False)
     any_tls.columns.name = mature.columns.name = None
+    assert mature.index.equals(any_tls.index), "both pivots come from the same rows"
     if atlas is not None:
         counts = atlas[~atlas.index.duplicated()].reindex(any_tls.index.get_level_values("patient_id"))
         known = counts.notna().all(axis=1).to_numpy()

@@ -58,3 +58,28 @@ def test_file_listing_gives_sizes_relative_to_the_folder(tmp_path):
     listing = external.file_listing(tmp_path)
 
     assert listing.to_dict("records") == [{"file": "sub/a.txt", "bytes": 5}]
+
+
+def test_extract_unpacks_tar_and_zip_once(tmp_path):
+    import tarfile
+    import zipfile
+
+    (tmp_path / "a.txt").write_text("hello")
+    with tarfile.open(tmp_path / "x.tar", "w") as tar:
+        tar.add(tmp_path / "a.txt", arcname="inner/a.txt")
+    with zipfile.ZipFile(tmp_path / "y.zip", "w") as archive:
+        archive.write(tmp_path / "a.txt", arcname="b.txt")
+
+    assert external.extract(tmp_path / "x.tar", tmp_path / "out_tar") == "ok"
+    assert external.extract(tmp_path / "y.zip", tmp_path / "out_zip") == "ok"
+
+    assert (tmp_path / "out_tar" / "inner" / "a.txt").read_text() == "hello"
+    assert (tmp_path / "out_zip" / "b.txt").read_text() == "hello"
+    assert external.extract(tmp_path / "x.tar", tmp_path / "out_tar") == "skip"
+
+
+def test_extract_rejects_an_unknown_archive_type(tmp_path):
+    (tmp_path / "x.rar").write_bytes(b"")
+
+    with pytest.raises(ValueError, match="unsupported archive"):
+        external.extract(tmp_path / "x.rar", tmp_path / "out")

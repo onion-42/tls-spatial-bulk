@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import tarfile
+import zipfile
 from pathlib import Path
 
 import pandas as pd
@@ -39,11 +41,32 @@ def fetch(url: str, dest: Path, size: int | None = None, retries: int = 5) -> st
     return "ok"
 
 
+def extract(archive: Path, dest: Path) -> str:
+    """Unpack a `.tar` / `.tar.gz` / `.tgz` / `.zip` archive into `dest` once; returns 'skip' or 'ok'.
+
+    A flag file `<dest>/.extracted-<archive name>` marks a finished extraction, so an interrupted one is repeated."""
+    archive, dest = Path(archive), Path(dest)
+    flag = dest / f".extracted-{archive.name}"
+    if flag.exists():
+        return "skip"
+    dest.mkdir(parents=True, exist_ok=True)
+    if archive.name.endswith((".tar", ".tar.gz", ".tgz")):
+        with tarfile.open(archive) as tar:
+            tar.extractall(dest, filter="data")  # "data": no absolute paths, links or device files from the archive
+    elif archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(dest)
+    else:
+        raise ValueError(f"unsupported archive type: {archive.name}")
+    flag.touch()
+    return "ok"
+
+
 def file_listing(folder: Path) -> pd.DataFrame:
     """Every file under `folder` with its size, for the download notebook's record."""
     folder = Path(folder)
     rows = [{"file": str(path.relative_to(folder)), "bytes": path.stat().st_size}
-            for path in sorted(folder.rglob("*")) if path.is_file()]
+            for path in sorted(folder.rglob("*")) if path.is_file() and not path.name.startswith(".extracted-")]
     return pd.DataFrame(rows, columns=["file", "bytes"])
 
 

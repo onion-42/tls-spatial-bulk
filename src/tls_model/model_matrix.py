@@ -123,9 +123,23 @@ def build(results: Path, codes, families, allow_missing: bool = False) -> pd.Dat
     return pd.concat(tables, ignore_index=True)
 
 
-def markdown(matrix: pd.DataFrame, head: str, split: str, block: str, rows: str = "all", labels: str = "condition",
-             conditions=None) -> str:
-    """Wide Markdown table: one row per model, one column per condition, cell = AUROC [95 % CI]; — = no number."""
+# README / report tables: (title, head, split, block, rows, labels)
+VIEWS = (
+    ("Head any, CV on train spots", "any", "cv", CV_BLOCK, "all", "condition"),
+    ("Head any, test: Visium spots", "any", "test", "visium:spots", "qc_pass", "condition"),
+    ("Head any, test: bulk TCGA (pathologist labels)", "any", "test", "bulk:all", "all", "condition"),
+    ("Head any, holdout: Visium spots", "any", "ood", "visium:spots", "qc_pass", "condition"),
+    ("Head any, holdout: bulk", "any", "ood", "bulk:all", "all", "condition"),
+    ("Head mature, CV on train spots (each condition's own labels)", "mature", "cv", CV_BLOCK, "all", "condition"),
+    ("Head mature (mature = SFL), test: Visium spots", "mature", "test", "visium:spots", "qc_pass", "sfl"),
+    ("Head mature (mature = SFL), holdout: Visium spots", "mature", "ood", "visium:spots", "qc_pass", "sfl"),
+    ("Head mature, holdout: bulk", "mature", "ood", "bulk:all", "all", "condition"),
+)
+
+
+def wide(matrix: pd.DataFrame, head: str, split: str, block: str, rows: str = "all", labels: str = "condition",
+         conditions=None) -> pd.DataFrame:
+    """One row per model, one column per condition, cell = AUROC [95 % CI] as text; — = no number."""
     conditions = list(conditions) if conditions is not None else list(dict.fromkeys(matrix["condition"]))
     view = matrix[(matrix["head"] == head) & (matrix["split"] == split) & (matrix["block"] == block)
                   & (matrix["rows"] == rows) & (matrix["labels"] == labels)]
@@ -138,9 +152,17 @@ def markdown(matrix: pd.DataFrame, head: str, split: str, block: str, rows: str 
         return f"{row['auroc']:.3f} [{row['auroc_lo']:.3f}, {row['auroc_hi']:.3f}]"
 
     cells = {(row["model"], row["condition"]): cell(row) for _, row in view.iterrows()}
-    lines = ["| model | " + " | ".join(conditions) + " |", "|---|" + "---|" * len(conditions)]
-    for model in dict.fromkeys(view["model"]):
-        lines.append(f"| {model} | " + " | ".join(cells.get((model, code), "—") for code in conditions) + " |")
+    records = [{"model": model, **{code: cells.get((model, code), "—") for code in conditions}}
+               for model in dict.fromkeys(view["model"])]
+    return pd.DataFrame(records, columns=["model", *conditions])
+
+
+def markdown(matrix: pd.DataFrame, head: str, split: str, block: str, rows: str = "all", labels: str = "condition",
+             conditions=None) -> str:
+    """`wide` as a Markdown table."""
+    table = wide(matrix, head, split, block, rows, labels, conditions)
+    lines = ["| " + " | ".join(table.columns) + " |", "|---|" + "---|" * (table.shape[1] - 1)]
+    lines += ["| " + " | ".join(row) + " |" for row in table.itertuples(index=False)]
     return "\n".join(lines)
 
 

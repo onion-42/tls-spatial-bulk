@@ -109,3 +109,18 @@ def test_frame_markdown_renders_a_plain_table():
 
     assert model_matrix.frame_markdown(frame).splitlines() == [
         "| condition | genes | filter_spots |", "|---|---|---|", "| base | 5000 | False |", "| qc | — | True |"]
+
+
+def test_wide_gives_the_same_cells_as_the_markdown_table_as_a_frame():
+    table = pd.DataFrame([{"condition": "qc", "model": "deployed", "head": "any", "split": "ood", "block": "b",
+                           "rows": "all", "labels": "condition", "n": 5, "n_pos": 1, "auroc": 0.5, "auroc_lo": 0.4,
+                           "auroc_hi": 0.6}])
+
+    wide = model_matrix.wide(table, head="any", split="ood", block="b", conditions=["base", "qc"])
+
+    assert wide.to_dict("records") == [{"model": "deployed", "base": "—", "qc": "0.500 [0.400, 0.600]"}]
+
+
+def test_views_name_existing_heads_and_splits():
+    assert {view[1] for view in model_matrix.VIEWS} <= {"any", "mature", "three"}
+    assert {view[2] for view in model_matrix.VIEWS} <= {"cv", "test", "ood"}

@@ -31,17 +31,7 @@ from tls_model import conditions, model_matrix  # noqa: E402
 FAMILIES = ("logreg", "lgbm", "pca_logreg", "tabpfn", "lightautoml")
 # README views: (title, head, split, block, rows, labels). Maturity is compared under one definition (SFL) and on
 # the QC-passed rows, so that the columns differ by the training condition only.
-VIEWS = (
-    ("Head any, CV on train spots", "any", "cv", model_matrix.CV_BLOCK, "all", "condition"),
-    ("Head any, test: Visium spots", "any", "test", "visium:spots", "qc_pass", "condition"),
-    ("Head any, test: bulk TCGA (pathologist labels)", "any", "test", "bulk:all", "all", "condition"),
-    ("Head any, holdout: Visium spots", "any", "ood", "visium:spots", "qc_pass", "condition"),
-    ("Head any, holdout: bulk", "any", "ood", "bulk:all", "all", "condition"),
-    ("Head mature, CV on train spots (each condition's own labels)", "mature", "cv", model_matrix.CV_BLOCK, "all", "condition"),
-    ("Head mature (mature = SFL), test: Visium spots", "mature", "test", "visium:spots", "qc_pass", "sfl"),
-    ("Head mature (mature = SFL), holdout: Visium spots", "mature", "ood", "visium:spots", "qc_pass", "sfl"),
-    ("Head mature, holdout: bulk", "mature", "ood", "bulk:all", "all", "condition"),
-)
+VIEWS = model_matrix.VIEWS
 README_START, README_END = "<!-- model-matrix:start -->", "<!-- model-matrix:end -->"
 log = logging.getLogger("build_model_matrix")
 

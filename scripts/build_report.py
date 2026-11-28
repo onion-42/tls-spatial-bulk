@@ -202,6 +202,27 @@ within-cohort z-scoring and cohort strata remove from the outcome models.</p>
 <script type="application/json" id=umap-data>{json.dumps(shown.to_dict("list"))}</script>"""
 
 
+def conditions_section() -> str:
+    """Model × condition AUROC tables from results/model_matrix.tsv (scripts/build_model_matrix.py)."""
+    path = RES / "model_matrix.tsv"
+    if not path.exists():
+        return "<p>Not built yet: run <code>scripts/build_model_matrix.py</code> after the condition runs.</p>"
+    from tls_model import model_matrix  # noqa: PLC0415 - only needed for this section
+
+    matrix = tsv(path)
+    summary = RES / "condition_summary.tsv"
+    parts = ["""<p>Five training conditions; each changes one thing against the previous one (spot QC, maturity = SFL,
+germinal-centre gene set + 500 robust highly variable genes, hard-label penalty in distillation). Cells: AUROC [95% CI];
+— = not evaluated. <code>saved_v1</code> = the earlier saved model, scored only on rows it never saw.</p>"""]
+    if summary.exists():
+        parts.append(table(tsv(summary), "Conditions (results/condition_summary.tsv)"))
+    for title, head, split, block, rows, labels in model_matrix.VIEWS:
+        wide = model_matrix.wide(matrix, head, split, block, rows, labels)
+        if len(wide):
+            parts.append(table(wide, f"{title} (rows: {rows}, labels: {labels})"))
+    return "\n".join(parts)
+
+
 def main() -> None:
     test, ood = tsv(RES / "test_metrics.tsv"), tsv(RES / "ood_metrics.tsv")
     cv_a, cv_b, forms = tsv(RES / "cv_stage_a.tsv"), tsv(RES / "cv_stage_b_any.tsv"), tsv(RES / "cv_forms.tsv")
@@ -490,6 +511,8 @@ ccRCC OS: patients high on both scores fare better than either score predicts. T
 largely the same IMvigor210 patients, so these are not independent confirmations.</p>
 {figure("05_added_value_chem.png", "Comparisons a and b, all patients.")}
 {figure("05_added_value_tmb_pdl1_chem.png", "Comparisons c–e, TMB-high + PD-L1 subset.")}"""),
+
+        "conditions": ("Models × conditions", conditions_section()),
 
         "limits": ("Limitations", """
 <ul>

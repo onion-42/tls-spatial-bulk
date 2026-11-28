@@ -18,8 +18,14 @@ dependencies = [
     "pyyaml>=6.0",
     "statsmodels>=0.15.0",
     "lifelines>=0.30.3",
-    "umap-learn>=0.5.12",
+    "umap-learn>=0.5.12,<0.6",
     "openpyxl>=3.1.5",
+    "seaborn>=0.13",
+    "kneed>=0.8",
+    "scikit-image>=0.22",
+    "igraph>=0.11",
+    "decontx-python>=0.3",
+    "pynndescent<0.7",
 ]
 
 [dependency-groups]
@@ -28,6 +34,7 @@ dev = [
     "ipykernel>=6.29",
     "nbconvert>=7.16",
     "nbformat>=5.10",
+    "papermill>=2.6",
 ]
 # Optional: the TabPFN comparison (scripts/compare_tabpfn.py). `uv sync --group tabpfn`; pulls in torch.
 # TabPFN-3.5 weights are non-commercial; accept the licence at https://ux.priorlabs.ai and set TABPFN_TOKEN.

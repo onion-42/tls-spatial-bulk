@@ -38,14 +38,15 @@ def blocks(obs: pd.DataFrame) -> list[tuple[str, str, np.ndarray]]:
 
 
 def main() -> None:
+    cfg = pipeline.load_config(pipeline.config_path(ROOT))
+    results = ROOT / cfg["paths"]["results"]
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-                        handlers=[logging.FileHandler(ROOT / "results" / "ablation_distillation.log"), logging.StreamHandler(sys.stdout)])
-    cfg = pipeline.load_config(ROOT / "config.yaml")
+                        handlers=[logging.FileHandler(results / "ablation_distillation.log"), logging.StreamHandler(sys.stdout)])
     units, meta = prepare.load_units(cfg, ROOT)
     keep = (units.obs["role"] != "holdout").to_numpy() | (units.obs["kind"] == "bulk").to_numpy()
     units = units[keep].copy()
     obs = units.obs
-    with open(ROOT / "models" / "tls_model.pkl", "rb") as handle:
+    with open(pipeline.model_file(cfg, ROOT), "rb") as handle:
         saved = pickle.load(handle)
     variant, best = saved["variant"], saved["best"]
     fc, seed = cfg["features"], cfg["split"]["seed"]
@@ -62,7 +63,7 @@ def main() -> None:
     for head in ("any", "mature"):
         final[head] = np.full(len(obs), np.nan)
         final[head][distill] = teacher[head].predict_proba(B[distill], names)
-    pseudo = pipeline.PseudoLabels(rows=distill, by_fold={}, final=final)
+    pseudo = pipeline.PseudoLabels(rows=distill, by_fold={}, final=final, label_penalty=pipeline.label_penalty(cfg))
     for head in ("any", "mature"):
         X, y, w = pipeline.fit_set(B, obs, head, pseudo)
         student[head] = pipeline.make_head(best[head], meta, fc["n_panel"], fc["n_pair_genes"], seed).fit(X, names, y, w)
@@ -84,7 +85,7 @@ def main() -> None:
                          "student_auroc": s["auroc"], "student_lo": s["auroc_lo"], "student_hi": s["auroc_hi"],
                          "delta": s["auroc"] - t["auroc"]})
     table = pd.DataFrame(rows)
-    table.to_csv(ROOT / "results" / "ablation_distillation.tsv", sep="\t", index=False)
+    table.to_csv(results / "ablation_distillation.tsv", sep="\t", index=False)
     pd.set_option("display.width", 200)
     log.info("\n%s", table.round(3).to_string())
 

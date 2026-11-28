@@ -26,18 +26,19 @@ from tls_model import evaluate, pipeline, prepare  # noqa: E402
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    cfg = pipeline.load_config(ROOT / "config.yaml")
+    cfg = pipeline.load_config(pipeline.config_path(ROOT))
     units, meta = prepare.load_units(cfg, ROOT)
     units = units[(units.obs["role"] != "holdout").to_numpy()].copy()
     obs = units.obs
-    with open(ROOT / "models" / "tls_model.pkl", "rb") as handle:
+    with open(pipeline.model_file(cfg, ROOT), "rb") as handle:
         saved = pickle.load(handle)
     logging.info("form %s, variant %s", saved["form"], saved["variant"])
     probs = pipeline.predict_three_in_chunks(units, meta, saved["variant"], saved)
     p = dict(zip(("any", "mature"), pipeline.heads_from_three(probs)))
 
     test = pipeline.evaluate_split(obs, probs, "test")
-    test.to_csv(ROOT / "results" / "test_metrics.tsv", sep="\t", index=False)
+    results = ROOT / cfg["paths"]["results"]
+    test.to_csv(results / "test_metrics.tsv", sep="\t", index=False)
     logging.info("\n%s", evaluate.metrics_table(test.to_dict("records")).to_string())
 
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
@@ -50,7 +51,7 @@ def main() -> None:
                 evaluate.reliability_curve(ax, y[m], p[head][m], kind)
         ax.set_title(f"test reliability — head {head}")
     fig.tight_layout()
-    fig.savefig(ROOT / "results" / "figures" / "03_reliability_test.png", dpi=120)
+    fig.savefig(results / "figures" / "03_reliability_test.png", dpi=120)
 
 
 if __name__ == "__main__":

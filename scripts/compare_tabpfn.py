@@ -1,5 +1,5 @@
-"""Side experiment: TabPFN against the existing families, same rows, same blocks and bootstrap as the model
-(`pipeline.evaluate_split`). The deployed model (models/tls_model.pkl) is only read.
+"""Side experiment: TabPFN, LightAutoML and the PCA baseline against the existing families, same rows, same blocks
+and bootstrap as the model (`pipeline.evaluate_variants`). The deployed model (models/tls_model.pkl) is only read.
 
 Feature selection (`--selection`):
     own      (default) every family selects for itself: lgbm by the deployed selector (its own SHAP), logreg by its
@@ -7,9 +7,14 @@ Feature selection (`--selection`):
     shared   one panel per head, chosen by the deployed selector, for all families (first version of the experiment)
 Tables and caches of `own` carry the suffix `_own`; `shared` keeps the unsuffixed names.
 
-Models: dummy (constant = gold training prevalence), logreg (family enet), lgbm, tabpfn; the last three as
+Models (`--families`): dummy (constant = gold training prevalence), logreg (family enet), lgbm, pca_logreg
+(StandardScaler -> PCA -> logistic regression on every gene column), tabpfn, lightautoml; all but dummy as
     teacher   fitted on the gold Visium train rows only
     student   fitted on the Visium train rows + the TCGA distill rows with the soft labels of its own teacher
+              (+ the hard-label penalty of the config, `distill.label_penalty`)
+LightAutoML lives in its own environment (`scripts/lightautoml_fit_predict.py`, run with `uv run --script`): it
+takes every base column, its internal cross-validation is grouped by patient, and it works to a time budget
+(`--lightautoml-timeout` seconds per fit, 4 fits), so its numbers depend on the machine and the number of cores.
 Heads any and mature are fitted; the 3-class rows are their product (hierarchy form). Raw head probabilities, no
 calibration: read AUROC / AUPRC (rank-based), not Brier, across models.
 
@@ -22,6 +27,12 @@ logreg and lgbm get.
     uv sync --group tabpfn                               # needs TABPFN_TOKEN (licence: https://ux.priorlabs.ai) and a GPU
     uv run python scripts/compare_tabpfn.py --pilot      # TabPFN teacher, head any, test split only: time + GPU memory
     uv run python scripts/compare_tabpfn.py              # -> results/tabpfn_comparison_own.tsv, results/tabpfn_deltas_own.tsv
+    uv run python scripts/compare_tabpfn.py --families lightautoml   # one family; the table is rebuilt from all caches
+    uv run python scripts/compare_tabpfn.py --collect    # no fit: the table from the caches that exist
+
+The table carries the columns `rows` (all / qc_pass / no_low_depth) and `labels` (condition / sfl): see
+`pipeline.evaluate_variants`. Paths follow the config in use (`pipeline.config_path`), so a condition of
+`scripts/run_conditions.py` writes to its own results folder.
 
 Idempotent: the predictions of a finished family are cached in results/tabpfn/<family>.npz and reused on a re-run;
 delete that folder after changing the data, config.yaml or models/tls_model.pkl. With `--weights resample` the TabPFN
@@ -45,13 +56,17 @@ from sklearn.metrics import roc_auc_score
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from tls_model import pipeline, prepare  # noqa: E402
+from tls_model import external_fit, pipeline, prepare  # noqa: E402
 from tls_model.models import TABPFN_WEIGHTS, three_class  # noqa: E402
 
-RES = ROOT / "results"
-CACHE = RES / "tabpfn"
-FAMILIES = {"logreg": "enet", "lgbm": "lgbm", "tabpfn": "tabpfn"}  # label in the tables -> HeadModel family
-OWN_SELECTOR = {"enet": "coef", "tabpfn": "all"}  # family -> its own selector; lgbm keeps the deployed one
+# label in the tables -> HeadModel family
+FAMILIES = {"logreg": "enet", "lgbm": "lgbm", "pca_logreg": "pca_logreg", "tabpfn": "tabpfn"}
+EXTERNAL = ("lightautoml",)  # fitted by a stand-alone script in its own environment
+DEFAULT_FAMILIES = tuple(FAMILIES)
+DELTA_FAMILIES = ("logreg", "lgbm", "tabpfn")
+# family -> its own selector; lgbm keeps the deployed one; pca_logreg takes every gene column whatever the selector
+OWN_SELECTOR = {"enet": "coef", "tabpfn": "all", "pca_logreg": None}
+LIGHTAUTOML_SCRIPT = ROOT / "scripts" / "lightautoml_fit_predict.py"
 ROLES = ("teacher", "student")
 HEADS = ("any", "mature")
 SPLITS = ("test", "ood")
@@ -66,6 +81,10 @@ def gpu_peak_gb() -> float:
     except ImportError:
         return float("nan")
     return torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else float("nan")
+
+
+def cache_file(cache: Path, label: str, weights: str, suffix: str) -> Path:
+    return cache / (f"{label}_{weights}{suffix}.npz" if label == "tabpfn" else f"{label}{suffix}.npz")
 
 
 def fit_family(family, B, names, obs, meta, cfg, selectors, weights, panels, heads=HEADS, roles=ROLES, own=True) -> dict:
@@ -95,9 +114,59 @@ def fit_family(family, B, names, obs, meta, cfg, selectors, weights, panels, hea
     for head in heads:
         final[head] = np.full(len(obs), np.nan)
         final[head][distill] = out["teacher"][head].predict_proba(B[distill], names)
-    pseudo = pipeline.PseudoLabels(rows=distill, by_fold={}, final=final)
+    pseudo = pipeline.PseudoLabels(rows=distill, by_fold={}, final=final, label_penalty=pipeline.label_penalty(cfg))
     out["student"] = {head: fit_head("student", head, *pipeline.fit_set(B, obs, head, pseudo)) for head in heads}
     return out
+
+
+def write_score_matrix(path: Path, units, rows: np.ndarray, meta: dict, variant: dict) -> list[str]:
+    """Base features of the scored units as one .npy file, written chunk by chunk (it does not fit in memory twice)."""
+    out, names = None, []
+    for start in range(0, len(rows), CHUNK):
+        B, names = pipeline.feature_matrix(units[rows[start : start + CHUNK]], meta, variant["representation"],
+                                           bool(variant["offset"]))
+        if out is None:
+            out = np.lib.format.open_memmap(path, mode="w+", dtype=np.float32, shape=(len(rows), B.shape[1]))
+        out[start : start + CHUNK] = B
+    out.flush()
+    return names
+
+
+def lightautoml_scores(units, rows, B, names, obs, meta, cfg, variant, work: Path, timeout: int, cpu_limit: int) -> dict:
+    """{role: (len(rows), 3)} from LightAutoML: teacher and student per head, every base column, grouped by patient.
+    The teacher also scores the distill rows: those predictions are the student's soft labels."""
+    work.mkdir(parents=True, exist_ok=True)
+    seed = cfg["split"]["seed"]
+    distill = pipeline.distill_rows(obs)
+    score_path, distill_path = work / "score.npy", work / "distill.npy"
+    scored_names = write_score_matrix(score_path, units, rows, meta, variant)
+    if scored_names != list(names):
+        raise ValueError("fit and score feature columns differ")
+    np.save(distill_path, B[distill])
+
+    def run(role: str, head: str, pseudo, scores: list[tuple[Path, Path, int]]) -> list[np.ndarray]:
+        X, y, w = pipeline.fit_set(B, obs, head, pseudo)
+        fit_input = external_fit.write_fit_input(work / f"{role}_{head}_in.npz", X, y, w,
+                                                 pipeline.fit_groups(obs, head, pseudo), names)
+        start = time.time()
+        out = external_fit.fit_predict(LIGHTAUTOML_SCRIPT, fit_input, scores, timeout, cpu_limit, seed)
+        log.info("fit lightautoml %s %s: %d rows x %d features, %.0f s", role, head, len(y), X.shape[1], time.time() - start)
+        fit_input.unlink()
+        return out
+
+    p, final = {}, {}
+    for head in HEADS:
+        pseudo_p, p["teacher", head] = run("teacher", head, None, [
+            (distill_path, work / f"teacher_{head}_distill.npy", int(distill.sum())),
+            (score_path, work / f"teacher_{head}_score.npy", len(rows))])
+        final[head] = np.full(len(obs), np.nan)
+        final[head][distill] = pseudo_p
+    pseudo = pipeline.PseudoLabels(rows=distill, by_fold={}, final=final, label_penalty=pipeline.label_penalty(cfg))
+    for head in HEADS:
+        (p["student", head],) = run("student", head, pseudo, [(score_path, work / f"student_{head}_score.npy", len(rows))])
+    for path in (score_path, distill_path):
+        path.unlink()
+    return {role: three_class(p[role, "any"], p[role, "mature"]) for role in ROLES}
 
 
 def score_units(units, rows: np.ndarray, meta: dict, variant: dict, fitted: dict) -> dict[str, np.ndarray]:
@@ -140,7 +209,7 @@ def delta_table(obs: pd.DataFrame, probs: dict[tuple[str, str], np.ndarray], n_b
     """TabPFN minus logreg / lgbm, per split, head, block and role."""
     rows = []
     for role in ROLES:
-        heads = {label: dict(zip(HEADS, pipeline.heads_from_three(probs[label, role]))) for label in FAMILIES}
+        heads = {label: dict(zip(HEADS, pipeline.heads_from_three(probs[label, role]))) for label in DELTA_FAMILIES}
         for split in SPLITS:
             for head in HEADS:
                 y = obs[pipeline.HEAD_LABEL[head]].to_numpy(dtype=float)
@@ -177,75 +246,95 @@ def pilot(units, meta, cfg, variant, selectors, weights, B, names, fit_obs, own)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="TabPFN vs dummy / logreg / lgbm on the test and holdout splits.")
+    parser = argparse.ArgumentParser(description="TabPFN / LightAutoML / PCA baseline vs dummy, logreg, lgbm on test and holdout.")
+    parser.add_argument("--families", nargs="+", choices=(*FAMILIES, *EXTERNAL), default=list(DEFAULT_FAMILIES),
+                        help="families to fit in this run; the tables are built from every cached family")
+    parser.add_argument("--collect", action="store_true", help="fit nothing: rebuild the tables from the caches")
     parser.add_argument("--weights", choices=TABPFN_WEIGHTS, default="resample", help="how TabPFN gets the sample weights")
     parser.add_argument("--pilot", action="store_true", help="TabPFN teacher, head any, test split only; writes no table")
     parser.add_argument("--selection", choices=("own", "shared"), default="own", help="feature selection per family or one shared panel")
+    parser.add_argument("--lightautoml-timeout", type=int, default=1800, help="time budget of one LightAutoML fit, seconds")
+    parser.add_argument("--cpu-limit", type=int, default=16, help="cores LightAutoML may use")
     parser.add_argument("--n-boot", type=int, default=1000)
     args = parser.parse_args()
-    CACHE.mkdir(parents=True, exist_ok=True)
+    cfg = pipeline.load_config(pipeline.config_path(ROOT))
+    res = ROOT / cfg["paths"]["results"]
+    cache = res / "tabpfn"
+    cache.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-                        handlers=[logging.FileHandler(RES / "compare_tabpfn.log"), logging.StreamHandler(sys.stdout)])
-    cfg = pipeline.load_config(ROOT / "config.yaml")
+                        handlers=[logging.FileHandler(res / "compare_tabpfn.log"), logging.StreamHandler(sys.stdout)])
     units, meta = prepare.load_units(cfg, ROOT)
-    with open(ROOT / "models" / "tls_model.pkl", "rb") as handle:
+    pipeline.assert_holdout_untouched(units.obs, cfg["cohorts"]["ood"])
+    with open(pipeline.model_file(cfg, ROOT), "rb") as handle:
         saved = pickle.load(handle)
     variant = saved["variant"]
     selectors = {head: saved["best"][head]["selector"] or "corr" for head in HEADS}
     own = args.selection == "own"
     suffix = "_own" if own else ""
-    log.info("units %s, variant %s, selectors %s, selection %s, tabpfn weights %s", units.shape, variant, selectors,
-             args.selection, args.weights)
+    to_fit = [] if args.collect else list(args.families)
+    log.info("units %s, variant %s, selectors %s, selection %s, tabpfn weights %s, families %s, label penalty %s",
+             units.shape, variant, selectors, args.selection, args.weights, to_fit, pipeline.label_penalty(cfg))
 
     fit_mask = units.obs["role"].isin(["train", "distill"]).to_numpy()
     fit_obs = units.obs[fit_mask].copy()
-    B, names = pipeline.feature_matrix(units[fit_mask], meta, variant["representation"], bool(variant["offset"]))
+    rows = np.flatnonzero(units.obs["split"].isin(SPLITS).to_numpy())
+    obs = units.obs.iloc[rows].copy()
+    missing = [label for label in to_fit if not cache_file(cache, label, args.weights, suffix).exists()]
+    B = names = None
+    if missing or args.pilot:
+        B, names = pipeline.feature_matrix(units[fit_mask], meta, variant["representation"], bool(variant["offset"]))
     if args.pilot:
         return pilot(units, meta, cfg, variant, selectors, args.weights, B, names, fit_obs, own)
 
-    rows = np.flatnonzero(units.obs["split"].isin(SPLITS).to_numpy())
-    obs = units.obs.iloc[rows].copy()
     log.info("fit rows %d, scored rows (test + holdout) %d", int(fit_mask.sum()), len(rows))
-    probs: dict[tuple[str, str], np.ndarray] = {}
     panels: dict = {}
     done, failed = [], []
-    for i, (label, family) in enumerate(FAMILIES.items(), 1):
-        cache = CACHE / (f"{label}_{args.weights}{suffix}.npz" if label == "tabpfn" else f"{label}{suffix}.npz")
-        log.info("[%d/%d] START %s", i, len(FAMILIES), label)
+    for i, label in enumerate(to_fit, 1):
+        path = cache_file(cache, label, args.weights, suffix)
+        log.info("[%d/%d] START %s", i, len(to_fit), label)
+        if path.exists():
+            log.info("[%d/%d] SKIP (cached %s) %s", i, len(to_fit), path.name, label)
+            continue
         try:
-            if cache.exists():
-                loaded = np.load(cache)
-                scores = {role: loaded[role] for role in ROLES}
-                log.info("[%d/%d] SKIP (cached %s) %s", i, len(FAMILIES), cache.name, label)
+            if label in EXTERNAL:
+                scores = lightautoml_scores(units, rows, B, names, fit_obs, meta, cfg, variant, cache / "lightautoml_work",
+                                            args.lightautoml_timeout, args.cpu_limit)
             else:
-                fitted = fit_family(family, B, names, fit_obs, meta, cfg, selectors, args.weights, panels, own=own)
+                fitted = fit_family(FAMILIES[label], B, names, fit_obs, meta, cfg, selectors, args.weights, panels, own=own)
                 scores = score_units(units, rows, meta, variant, fitted)
-                np.savez_compressed(cache, **scores)
-            probs.update({(label, role): scores[role] for role in ROLES})
+            np.savez_compressed(path, **scores)
             done.append(label)
-            log.info("[%d/%d] OK %s (peak GPU memory %.1f GB)", i, len(FAMILIES), label, gpu_peak_gb())
+            log.info("[%d/%d] OK %s (peak GPU memory %.1f GB)", i, len(to_fit), label, gpu_peak_gb())
         except Exception:  # one family failing (e.g. GPU out of memory) must not lose the others
             failed.append(label)
-            log.exception("[%d/%d] FAIL %s", i, len(FAMILIES), label)
+            log.exception("[%d/%d] FAIL %s", i, len(to_fit), label)
     dummy = pipeline.dummy_scores(units.obs, meta)[rows]
     del units, B
 
-    tables = [pipeline.evaluate_split(obs, dummy, split, args.n_boot).assign(model="dummy", role="-") for split in SPLITS]
+    probs: dict[tuple[str, str], np.ndarray] = {}
+    for label in (*FAMILIES, *EXTERNAL):
+        path = cache_file(cache, label, args.weights, suffix)
+        if path.exists():
+            loaded = np.load(path)
+            probs.update({(label, role): loaded[role] for role in ROLES})
+    log.info("families in the table: %s", sorted({label for label, _ in probs}))
+    tables = [pipeline.evaluate_variants(obs, dummy, split, args.n_boot).assign(model="dummy", role="-") for split in SPLITS]
     for (label, role), p in probs.items():
         for split in SPLITS:
             log.info("metrics %s %s on %s", label, role, split)
-            tables.append(pipeline.evaluate_split(obs, p, split, args.n_boot).assign(model=label, role=role))
+            tables.append(pipeline.evaluate_variants(obs, p, split, args.n_boot).assign(model=label, role=role))
     out = pd.concat(tables, ignore_index=True)
-    key = ["split", "head", "block", "model", "role"]
+    key = ["split", "head", "block", "rows", "labels", "model", "role"]
     out = out[[*key, *[c for c in out.columns if c not in key]]]
     out["tabpfn_weights"] = np.where(out["model"] == "tabpfn", args.weights, "")
     out["selection"] = args.selection
-    out.to_csv(RES / f"tabpfn_comparison{suffix}.tsv", sep="\t", index=False)
-    pivot = out[out["head"].isin(HEADS)].pivot_table(index=["split", "head", "block"], columns=["role", "model"], values="auroc")
+    out.to_csv(res / f"tabpfn_comparison{suffix}.tsv", sep="\t", index=False)
+    plain = out[out["head"].isin(HEADS) & (out["rows"] == "all") & (out["labels"] == "condition")]
+    pivot = plain.pivot_table(index=["split", "head", "block"], columns=["role", "model"], values="auroc")
     log.info("\n%s", pivot.round(3).to_string())
-    if not failed:
+    if all((label, role) in probs for label in DELTA_FAMILIES for role in ROLES):
         deltas = delta_table(obs, probs, args.n_boot)
-        deltas.to_csv(RES / f"tabpfn_deltas{suffix}.tsv", sep="\t", index=False)
+        deltas.to_csv(res / f"tabpfn_deltas{suffix}.tsv", sep="\t", index=False)
         log.info("\n%s", deltas.round(3).to_string())
     log.info("SUMMARY done=%d failed=%d", len(done), len(failed))
     if failed:

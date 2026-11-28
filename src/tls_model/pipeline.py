@@ -13,6 +13,7 @@ direct no TLS / immature / mature classifier compared with the product of the tw
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,9 +43,29 @@ MODEL_LABEL = "atlas"  # label_source of cohorts scored apart, against labels ma
 __all__ = ["roles", "ROLES", "three_class_label"]
 
 
-def load_config(path: Path = Path("config.yaml")) -> dict:
-    with Path(path).open(encoding="utf-8") as handle:
+CONFIG_ENV = "TLS_MODEL_CONFIG"  # path of the config of one condition (scripts/run_conditions.py sets it)
+MODEL_FILE = "tls_model.pkl"
+
+
+def config_path(root: Path = Path(".")) -> Path:
+    """The config in use: the file named by the environment variable CONFIG_ENV, else <root>/config.yaml."""
+    override = os.environ.get(CONFIG_ENV)
+    return Path(override) if override else Path(root) / "config.yaml"
+
+
+def load_config(path: Path | None = None) -> dict:
+    with Path(path if path is not None else config_path()).open(encoding="utf-8") as handle:
         return yaml.safe_load(handle)
+
+
+def model_file(cfg: dict, root: Path) -> Path:
+    """Where the deployed model of this config is saved."""
+    return Path(root) / cfg.get("paths", {}).get("models", "models") / MODEL_FILE
+
+
+def label_penalty(cfg: dict) -> float:
+    """lambda of the hard-label penalty in the student loss (0 = plain self-distillation)."""
+    return float((cfg.get("distill") or {}).get("label_penalty", 0.0))
 
 
 def candidate_name(candidate: dict) -> str:
@@ -175,6 +196,17 @@ def _fit_rows(obs: pd.DataFrame, head: str, pseudo: PseudoLabels, exclude: np.nd
 def unit_base_weights(obs: pd.DataFrame, head: str, pseudo: PseudoLabels, exclude: np.ndarray | None = None) -> np.ndarray:
     """Balanced weight of every distill row in a student fit, before the soft targets split it between classes."""
     return _fit_rows(obs, head, pseudo, exclude)[3]
+
+
+def fit_groups(obs: pd.DataFrame, head: str, pseudo: PseudoLabels | None, exclude: np.ndarray | None = None) -> np.ndarray:
+    """Patient of every row of `fit_set` (same order: train rows, then the distill rows once per class), for models
+    that run their own grouped cross-validation."""
+    patient = obs["patient"].to_numpy()
+    if pseudo is None:
+        rows = train_rows(obs, head)
+        return patient[rows & ~exclude] if exclude is not None else patient[rows]
+    rows, distill, _, _ = _fit_rows(obs, head, pseudo, exclude)
+    return np.concatenate([patient[rows]] + [patient[distill]] * len(HEAD_CLASSES[head]))
 
 
 def fit_set(B: np.ndarray, obs: pd.DataFrame, head: str, pseudo: PseudoLabels | None, fold: int | None = None,
@@ -549,6 +581,43 @@ def evaluate_split(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int
                      "spearman": section_spearman(sections[spots], heads[0][1][spots],
                                                   obs["tls_any"].to_numpy(dtype=float)[spots])})
     return pd.DataFrame(rows)
+
+
+MATURITY_LABELS = {"sfl": "tls_mature_sfl"}  # maturity definitions every condition is also scored with
+ROW_SETS = ("all", "qc_pass", "no_low_depth")
+
+
+def _row_sets(obs: pd.DataFrame) -> dict[str, np.ndarray]:
+    """Row sets of the evaluation: all units, the units that pass spot QC, the units outside low-depth sections.
+    A set that removes nothing is left out."""
+    sets = {"all": np.ones(len(obs), dtype=bool)}
+    if "qc_pass" in obs:
+        sets["qc_pass"] = obs["qc_pass"].to_numpy(dtype=bool)
+    if "low_depth" in obs:
+        sets["no_low_depth"] = ~obs["low_depth"].to_numpy(dtype=bool)
+    return {name: keep for name, keep in sets.items() if name == "all" or not keep.all()}
+
+
+def evaluate_variants(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int = 1000) -> pd.DataFrame:
+    """`evaluate_split` on every row set (column `rows`) and maturity definition (column `labels`): `condition` =
+    the labels of this run, `sfl` = mature is a secondary follicle-like TLS. Under `sfl` only the rows that depend on
+    maturity are reported (heads mature and 3-class), and only when the definition differs from the run's own."""
+    probs = np.asarray(probs, dtype=float)
+    own = obs["tls_mature"].to_numpy(dtype=float)
+    frames = []
+    for rows_name, keep in _row_sets(obs).items():
+        view, p = obs[keep], probs[keep]
+        frames.append(evaluate_split(view, p, split, n_boot).assign(rows=rows_name, labels="condition"))
+        for labels_name, column in MATURITY_LABELS.items():
+            if column not in obs or probs.ndim == 1:
+                continue
+            other = obs[column].to_numpy(dtype=float)
+            if np.array_equal(own[keep], other[keep], equal_nan=True):
+                continue
+            relabelled = view.assign(tls_mature=other[keep], tls_three=three_class_label(view["tls_any"], other[keep]))
+            table = evaluate_split(relabelled, p, split, n_boot)
+            frames.append(table[table["head"].isin(["mature", "3-class"])].assign(rows=rows_name, labels=labels_name))
+    return pd.concat(frames, ignore_index=True)
 
 
 def _model_label_rows(obs: pd.DataFrame, heads, split: str, n_boot: int) -> list[dict]:

@@ -44,7 +44,7 @@ def thin_roc(y: np.ndarray, s: np.ndarray) -> dict:
 def roc_data(cfg: dict, paths: dict) -> list[dict]:
     units, meta = prepare.load_units(cfg, ROOT)
     obs = units.obs
-    with open(ROOT / "models" / "tls_model.pkl", "rb") as handle:
+    with open(pipeline.model_file(cfg, ROOT), "rb") as handle:
         saved = pickle.load(handle)
     variant = saved["variant"]
     B, names = pipeline.feature_matrix(units, meta, variant["representation"], bool(variant["offset"]))

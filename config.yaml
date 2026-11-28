@@ -8,6 +8,7 @@ paths:
   processed: data/processed
   geomx: data/private/geomx
   results: results
+  models: models
 
 cohorts:
   # Bulk cohorts held out whole (true holdout, notebook 04 only).

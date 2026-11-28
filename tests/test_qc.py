@@ -50,3 +50,27 @@ def test_keep_mask_drops_excluded_always_and_failed_spots_only_when_filtering():
 
     assert qc.keep_mask(excluded, qc_pass, filter_spots=True).tolist() == [True, False, False]
     assert qc.keep_mask(excluded, qc_pass, filter_spots=False).tolist() == [True, False, True]
+
+
+def test_mt_share_is_the_share_of_counts_in_mt_genes_and_nan_without_them():
+    counts = sp.csr_matrix(np.array([[1.0, 3.0, 0.0], [0.0, 0.0, 0.0]]))
+
+    assert np.allclose(qc.mt_share(counts, ["MT-CO1", "ACTB", "mt-nd1"]), [0.25, 0.0])
+    assert np.isnan(qc.mt_share(counts, ["A", "B", "C"])).all()  # probe panels carry no mitochondrial gene
+
+
+def test_section_summary_counts_what_qc_removes_per_label():
+    import pandas as pd
+
+    obs = pd.DataFrame(
+        {
+            "n_umi": [900.0, 950.0, 5000.0, 6000.0], "qc_pass": [False, False, True, True],
+            "tls": [1.0, 0.0, 1.0, 0.0], "tls_mature": [1.0, np.nan, 0.0, np.nan],
+        }
+    )
+
+    summary = qc.section_summary(obs, low_depth_median_umi=3000)
+
+    assert summary == {"spots_dropped": 2, "share_dropped": 0.5, "tls_spots_dropped": 1, "mature_spots_dropped": 1,
+                       "immature_spots_dropped": 0, "low_depth": True}
+    assert not qc.section_summary(obs, low_depth_median_umi=1000)["low_depth"]

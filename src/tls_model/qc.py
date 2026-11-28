@@ -54,3 +54,28 @@ def keep_mask(excluded: np.ndarray, qc_pass: np.ndarray, filter_spots: bool) -> 
     """Spots that enter the units: never the excluded ones, and only QC-passed ones when filtering."""
     keep = ~np.asarray(excluded, dtype=bool)
     return keep & np.asarray(qc_pass, dtype=bool) if filter_spots else keep
+
+
+def mt_share(counts, var_names) -> np.ndarray:
+    """Share of each spot's counts in mitochondrial genes (symbol starts with MT-); NaN when the panel has none."""
+    counts = sp.csr_matrix(counts)
+    is_mt = np.array([str(name).upper().startswith("MT-") for name in var_names])
+    if not is_mt.any():
+        return np.full(counts.shape[0], np.nan)
+    total = np.asarray(counts.sum(axis=1)).ravel().astype(float)
+    mito = np.asarray(counts[:, is_mt].sum(axis=1)).ravel().astype(float)
+    return np.divide(mito, total, out=np.zeros_like(total), where=total > 0)
+
+
+def section_summary(obs: pd.DataFrame, low_depth_median_umi: float) -> dict:
+    """What spot QC removes in one section (columns n_umi, qc_pass, tls, tls_mature) and the low-depth flag."""
+    dropped = ~obs["qc_pass"].to_numpy(dtype=bool)
+    mature = obs["tls_mature"].to_numpy(dtype=float)
+    return {
+        "spots_dropped": int(dropped.sum()),
+        "share_dropped": float(dropped.mean()) if len(obs) else 0.0,
+        "tls_spots_dropped": int((dropped & (obs["tls"].to_numpy(dtype=float) == 1)).sum()),
+        "mature_spots_dropped": int((dropped & (mature == 1)).sum()),
+        "immature_spots_dropped": int((dropped & (mature == 0)).sum()),
+        "low_depth": is_low_depth(obs["n_umi"].to_numpy(dtype=float), low_depth_median_umi),
+    }

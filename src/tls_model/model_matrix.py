@@ -142,3 +142,17 @@ def markdown(matrix: pd.DataFrame, head: str, split: str, block: str, rows: str 
     for model in dict.fromkeys(view["model"]):
         lines.append(f"| {model} | " + " | ".join(cells.get((model, code), "—") for code in conditions) + " |")
     return "\n".join(lines)
+
+
+def frame_markdown(frame: pd.DataFrame) -> str:
+    """A data frame as a Markdown table; missing values are shown as —, whole floats without a decimal part."""
+    def cell(value) -> str:
+        if pd.isna(value):
+            return "—"
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value)
+
+    lines = ["| " + " | ".join(map(str, frame.columns)) + " |", "|" + "---|" * frame.shape[1]]
+    lines += ["| " + " | ".join(cell(v) for v in row) + " |" for row in frame.itertuples(index=False)]
+    return "\n".join(lines)

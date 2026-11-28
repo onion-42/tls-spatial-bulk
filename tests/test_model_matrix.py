@@ -102,3 +102,10 @@ def test_markdown_marks_a_cell_without_a_number():
     text = model_matrix.markdown(table, head="any", split="ood", block="b", conditions=["base", "qc"])
 
     assert "| deployed | — | 0.500 |" in text
+
+
+def test_frame_markdown_renders_a_plain_table():
+    frame = pd.DataFrame({"condition": ["base", "qc"], "genes": [5000, None], "filter_spots": [False, True]})
+
+    assert model_matrix.frame_markdown(frame).splitlines() == [
+        "| condition | genes | filter_spots |", "|---|---|---|", "| base | 5000 | False |", "| qc | — | True |"]

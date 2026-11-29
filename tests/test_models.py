@@ -239,3 +239,38 @@ def test_pca_logreg_caps_components_at_what_the_data_allow():
 
     assert head.model[1].n_components_ == 6  # six gene columns
     assert head.shap_values(B, names) is None
+
+
+def _zero_inflated_expression(n=8000, n_cols=200, n_signal=10, seed=0):
+    """log1p counts of mostly rarely expressed genes; the first `n_signal` genes are up in class 1; 10 patients."""
+    rng = np.random.default_rng(seed)
+    patient = rng.integers(0, 10, n)
+    y = (rng.uniform(size=n) < 0.25).astype(int)
+    rate = np.exp(rng.normal(-1, 1.5, n_cols))
+    lift = 1 + 2 * y[:, None] * (np.arange(n_cols) < n_signal)
+    counts = rng.poisson(rate[None, :] * lift * np.exp(rng.normal(0, 1, (n, 1))))
+    return np.log1p(counts).astype(np.float32), y, patient, [f"gene:G{i}" for i in range(n_cols)]
+
+
+def test_enet_fits_sparse_expression_without_saturating():
+    # the stochastic-gradient fit diverged on such columns: predictions stuck at 0 / 1 and a rank order near chance
+    from sklearn.metrics import roc_auc_score
+
+    X, y, patient, names = _zero_inflated_expression()
+    train, held = patient < 7, patient >= 7
+
+    model = models.HeadModel("enet", "all").fit(X[train], names, y[train], np.ones(int(train.sum())))
+    p = model.predict_proba(X[held], names)
+
+    assert roc_auc_score(y[held], p) > 0.97
+    assert np.mean((p < 1e-4) | (p > 1 - 1e-4)) < 0.5
+
+
+def test_coef_selector_ranks_the_signal_genes_near_the_top():
+    # coefficients of a joint fit need not put every marginal signal gene in the top 10, but none should fall far
+    X, y, _, names = _zero_inflated_expression()
+
+    scores = models.HeadModel("enet", "coef")._score(X, y, np.ones(len(y)))
+
+    rank = np.argsort(np.argsort(-scores))
+    assert rank[:10].max() < 25

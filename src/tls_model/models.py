@@ -5,7 +5,9 @@ Families:
     signature   logistic regression on ssGSEA scores of public signatures (pre-specified baseline)
     prev_panel  elastic-net on a fixed external gene panel (the previous model's genes)
     ktsp        k top-scoring pairs: votes of "gene i < gene j" rules (rank-only classifier)
-    enet        elastic-net logistic regression on the selected panel
+    enet        elastic-net logistic regression on the selected panel (stochastic gradient with an adaptive step;
+                the default `optimal` step with averaging diverged on sparse expression columns before 2026-11-29:
+                predictions stuck at 0 / 1, out-of-fold AUROC below 0.5)
     lgbm        LightGBM on the selected panel
     tabpfn      TabPFN (tabular foundation model, in-context learning) on the selected panel; binary heads only;
                 needs the optional dependency group `tabpfn` and a GPU for more than ~5,000 rows
@@ -48,8 +50,10 @@ LGBM_PARAMS = dict(
     subsample=0.8, subsample_freq=1, colsample_bytree=0.5, reg_lambda=1.0, verbose=-1,
 )
 SHAP_SELECTOR_PARAMS = {**LGBM_PARAMS, "n_estimators": 200, "colsample_bytree": 0.3}
-# Elastic-net logistic regression via SGD: saga needed ~200 s per fit on ~22k units.
-ENET_PARAMS = dict(loss="log_loss", penalty="elasticnet", l1_ratio=0.5, alpha=1e-3, max_iter=50, tol=1e-4, average=True)
+# Elastic-net logistic regression via SGD: saga needed ~200 s per fit on ~22k units. Adaptive step from eta0: the
+# default `optimal` step (1 / (alpha * t)) with averaging diverged on sparse expression columns.
+ENET_PARAMS = dict(loss="log_loss", penalty="elasticnet", l1_ratio=0.5, alpha=1e-3, learning_rate="adaptive", eta0=0.01,
+                   max_iter=1000, tol=1e-4)
 EPS = 1e-6
 
 

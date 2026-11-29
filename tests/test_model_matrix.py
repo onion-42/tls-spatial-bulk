@@ -181,3 +181,24 @@ def test_a_condition_folder_without_result_files_gives_no_rows(tmp_path):
     rows = model_matrix.condition_rows(tmp_path / "results" / "qc", "qc")
 
     assert len(rows) == 0
+
+
+def test_baseline_rows_keep_their_head_and_a_three_class_row_reads_the_mature_class(tmp_path):
+    res = _write_condition(tmp_path, "qc_sfl")
+    gc = "GC gene set (GC_maturity)"
+    extra = pd.DataFrame([
+        {"split": "ood", "model": gc, "head": "mature", "block": "visium:spots", "rows": "all", "labels": "condition",
+         "n": 50, "n_pos": 20, "auroc": 0.64, "f1": 0.5},
+        {"split": "ood", "model": gc, "head": "3-class", "block": "visium:spots", "rows": "all", "labels": "condition",
+         "n": 500, "n_pos": 20, "f1_mature": 0.1, "f1_mature_all_positive": 0.08},
+    ])
+    old = pd.read_csv(res / "baselines.tsv", sep="\t").assign(head="any")
+    pd.concat([old, extra]).to_csv(res / "baselines.tsv", sep="\t", index=False)
+
+    table = model_matrix.condition_rows(res, "qc_sfl")
+
+    rows = table[(table["model"] == gc) & (table["rows"] == "all") & (table["labels"] == "condition")]
+    assert set(rows["head"]) == {"mature", "3-class"}
+    three = rows[rows["head"] == "3-class"].iloc[0]
+    assert three["f1"] == 0.1 and three["f1_all_positive"] == 0.08 and np.isnan(three["auroc"])
+    assert set(table.loc[table["model"] == "Cabrita (TLS_SKCM)", "head"]) == {"any"}

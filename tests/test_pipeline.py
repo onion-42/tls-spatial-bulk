@@ -509,3 +509,50 @@ def test_crossfit_three_scores_without_a_labelled_spot_are_nan_not_missing():
     assert all(np.isnan(value) for value in out.values())
     scored = pipeline.crossfit_three_scores(obs, probs, folds)
     assert np.isclose(scored["f1_mature_all_positive_spot"], 2 * (1 / 6) / (1 + 1 / 6))  # a sixth of the spots is mature
+
+
+def test_mature_vs_rest_marks_only_mature_tls_positive_and_drops_unknown_maturity():
+    obs = _units().obs.copy()
+    first_tls = obs.index[(obs["tls_any"] == 1).to_numpy()][0]
+    obs.loc[first_tls, "tls_mature"] = np.nan  # a TLS of unknown maturity
+    obs["tls_three"] = pipeline.three_class_column(obs)
+
+    rest = pipeline.mature_vs_rest(obs)
+
+    three = obs["tls_three"].to_numpy(dtype=float)
+    y = rest["tls_any"].to_numpy(dtype=float)
+    known = ~np.isnan(three) & (obs["label_source"] == "pathologist").to_numpy()
+    assert np.array_equal(y[known], (three[known] == 2).astype(float))
+    assert np.isnan(y[~known]).all() and np.isnan(rest.loc[first_tls, "tls_any"])
+    assert obs["tls_any"].notna().all()  # the input is not modified
+
+
+def test_a_score_evaluated_as_head_mature_is_scored_on_tls_units_under_every_maturity_definition():
+    units = _units()
+    obs = units.obs.copy()
+    obs["tls_mature_sfl"] = np.where(obs["tls_any"] == 1, 1.0 - obs["tls_mature"], np.nan)  # differs from own labels
+    raw = units.X[:, 1].astype(float)
+    score = (raw - raw.min()) / (raw.max() - raw.min())  # a [0, 1] ranking, as the reference scores are
+    thresholds = {"mature": pipeline.decision_thresholds(obs, "mature", score, {"spot_prior": {"mature": 0.4}})}
+
+    table = pipeline.evaluate_variants(obs, score, "ood", n_boot=20, thresholds=thresholds, head="mature")
+
+    assert set(table["head"]) == {"mature"} and set(table["labels"]) == {"condition", "sfl"}
+    spots = table[(table["block"] == "visium:spots") & (table["labels"] == "condition") & (table["rows"] == "all")]
+    expected = pipeline.scored_rows(obs, "mature", "ood") & (obs["unit"] == "spot").to_numpy()
+    assert int(spots["n"].iloc[0]) == int(expected.sum())
+    assert int(spots["n_pos"].iloc[0]) == int(obs.loc[expected, "tls_mature"].sum())
+    assert spots["f1"].notna().all()
+
+
+def test_maturity_baseline_score_ranks_by_the_gc_genes_inside_the_panel():
+    units = _units()
+    mature = (units.obs["tls_mature"] == 1).to_numpy()
+    units.X[:, 3] += 3 * mature
+
+    scores = pipeline.maturity_baseline_scores(units, {"genes": list(units.var_names)}, ["G3", "G4", "NOT_IN_PANEL"])
+
+    assert set(scores) == {pipeline.GC_BASELINE}
+    gc = scores[pipeline.GC_BASELINE]
+    assert len(gc) == units.n_obs and gc.min() == 0 and gc.max() == 1
+    assert gc[mature].mean() > gc[~mature].mean()

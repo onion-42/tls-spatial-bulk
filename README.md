@@ -92,7 +92,11 @@ maturity head shows.
 
 **Reference points** (`results/baselines.tsv`, `scripts/score_baselines.py`): the same blocks and bootstrap for a dummy
 (one constant per unit kind = the gold training prevalence; AUROC 0.5 by construction) and the three published TLS
-signatures scored by ssGSEA on the model's gene panel (rankings, no calibration). AUROC [95 % CI]:
+signatures scored by ssGSEA on the model's gene panel (rankings, no calibration). For maturity the reference is the
+germinal-centre gene set `GC_maturity` (10 genes of `signatures.tsv`, ssGSEA, no training), present in every condition
+even where it is not a model feature: as head mature (mature against immature among the units with a TLS) and as the
+mature class among all units (head 3-class), with its decision thresholds fitted on training rows only, like those of
+the signatures. AUROC [95 % CI] of head any:
 
 | evaluation | ours | best signature | 12-chemokine | Cabrita | TLS imprint |
 |---|---|---|---|---|---|

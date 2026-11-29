@@ -113,7 +113,9 @@ def condition_rows(res: Path, code: str) -> pd.DataFrame:
         frames.append(_metric_rows(comparison, label))
     if (res / BASELINES).exists():
         baselines = pd.read_csv(res / BASELINES, sep="\t")
-        baselines = baselines[~baselines["model"].isin([OWN_MODEL, "dummy"])].assign(head="any")
+        baselines = baselines[~baselines["model"].isin([OWN_MODEL, "dummy"])]
+        if "head" not in baselines:  # files written before the maturity reference carry head any only
+            baselines = baselines.assign(head="any")
         frames.append(_metric_rows(baselines, baselines["model"].to_numpy()))
     if (res / SAVED).exists():
         frames.append(_metric_rows(pd.read_csv(res / SAVED, sep="\t"), "saved_v1"))

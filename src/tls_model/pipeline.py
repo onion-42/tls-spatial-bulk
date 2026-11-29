@@ -644,6 +644,7 @@ def predict_three_in_chunks(units, meta: dict, variant: dict, saved: dict, chunk
 
 
 BASELINE_SIGNATURES = {"Cabrita (TLS_SKCM)": "TLS_SKCM", "12-chemokine (TLS_Chem)": "TLS_Chem"}
+GC_BASELINE = "GC gene set (GC_maturity)"  # maturity reference without training (`maturity_baseline_scores`)
 TLS_IMPRINT = (  # Meylan et al., Immunity 2022 (29 genes as listed in Nat Commun 2025, PMC12059173)
     "IGHA1", "IGHG1", "IGHG2", "IGHG3", "IGHG4", "IGHGP", "IGHM", "IGKC", "IGLC1", "IGLC2", "IGLC3", "JCHAIN",
     "CD79A", "FCRL5", "MZB1", "SSR4", "XBP1", "TRBC2", "IL7R", "CXCL12", "LUM", "C1QA", "C7", "CD52", "APOE",
@@ -666,15 +667,37 @@ def baseline_scores(units, meta: dict, chunk: int = PREDICT_CHUNK) -> dict[str, 
     min-max scaled to [0, 1]: they rank units but are not probabilities."""
     signatures = {label: meta["signatures"][name] for label, name in BASELINE_SIGNATURES.items()}
     signatures["TLS imprint (Meylan 2022)"] = [g for g in TLS_IMPRINT if g in set(meta["genes"])]
+    return {"dummy": dummy_scores(units.obs, meta), **_signature_scores(units, list(meta["genes"]), signatures, chunk)}
+
+
+def maturity_baseline_scores(units, meta: dict, gc_genes, chunk: int = PREDICT_CHUNK) -> dict[str, np.ndarray]:
+    """Reference score of maturity without training: ssGSEA of the germinal-centre gene set (`GC_maturity` of
+    signatures.tsv, passed in so that it exists in every condition, also where it is not a model feature), on the
+    genes of the panel; scaled to [0, 1] like `baseline_scores`."""
     genes = list(meta["genes"])
+    kept = [g for g in gc_genes if g in set(genes)]
+    return _signature_scores(units, genes, {GC_BASELINE: kept}, chunk)
+
+
+def _signature_scores(units, genes: list[str], signatures: dict[str, list[str]], chunk: int) -> dict[str, np.ndarray]:
     values = np.empty((units.n_obs, len(signatures)), dtype=np.float32)
     for start in range(0, units.n_obs, chunk):
         values[start : start + chunk] = ssgsea(np.asarray(units.X[start : start + chunk], dtype=np.float32), genes, signatures)
-    out = {"dummy": dummy_scores(units.obs, meta)}
+    out = {}
     for i, label in enumerate(signatures):
         score = values[:, i].astype(float)  # min-max to [0, 1]: a ranking, not a probability (metrics that need one apply)
         out[label] = (score - score.min()) / max(score.max() - score.min(), EPS)
     return out
+
+
+def mature_vs_rest(obs: pd.DataFrame) -> pd.DataFrame:
+    """A copy of `obs` whose `tls_any` is the label of the main metric, mature TLS against every other unit: 1 for a
+    mature TLS, 0 for no TLS or an immature one, NaN where the 3-class label is unknown or not a pathologist's. A
+    one-score reference evaluated as head any on this copy gives the F1 of the mature class among all units."""
+    three = three_class_column(obs)
+    y = np.where(np.isnan(three), np.nan, (three == 2).astype(float))
+    y[(obs["label_source"] != "pathologist").to_numpy()] = np.nan
+    return obs.assign(tls_any=y)
 
 
 # ------------------------------------------------------------------------------------------------ evaluation
@@ -701,9 +724,10 @@ def _bootstrap_groups(block: str, obs: pd.DataFrame, mask: np.ndarray) -> np.nda
 
 
 def evaluate_split(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int = 1000,
-                   thresholds: dict[str, dict[str, float]] | None = None) -> pd.DataFrame:
+                   thresholds: dict[str, dict[str, float]] | None = None, head: str = "any") -> pd.DataFrame:
     """Metrics per cohort / data block for one split; spot metrics bootstrap whole sections.
-    probs: (n, 3) class probabilities -> heads any + mature and 3-class rows; a 1-D P(TLS) -> head any only.
+    probs: (n, 3) class probabilities -> heads any + mature and 3-class rows; a 1-D score -> the single head `head`
+    (any = P(TLS), mature = a maturity score scored on the units with a TLS).
     thresholds: {head: {calibration kind: t}} fitted on training rows (`decision_thresholds`) -> F1, precision and
     recall of every head and, for 3-class rows, of the classes ruled by `decide`. A block that holds a unit whose
     kind has no threshold (e.g. GeoMx regions) gets no decision metric."""
@@ -711,7 +735,7 @@ def evaluate_split(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int
     thresholds = thresholds or {}
     kind = calibration_kind(obs)
     if probs.ndim == 1:
-        heads, three = [("any", probs)], None
+        heads, three = [(head, probs)], None
     else:
         p_any, p_mature = heads_from_three(probs)
         heads, three = [("any", p_any), ("mature", p_mature)], probs
@@ -744,7 +768,7 @@ def evaluate_split(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int
                          **multiclass_metrics(y3[mask], three[mask], groups, n_boot, decisions=decisions)})
     rows += _model_label_rows(obs, heads, split, n_boot)
     spots = (obs["split"] == split).to_numpy() & (obs["unit"] == "spot").to_numpy()
-    if spots.any() and obs.loc[spots, "section"].nunique() > 2:
+    if heads[0][0] == "any" and spots.any() and obs.loc[spots, "section"].nunique() > 2:
         rows.append({"split": split, "head": "any", "block": "visium:section_spearman",
                      "spearman": section_spearman(sections[spots], heads[0][1][spots],
                                                   obs["tls_any"].to_numpy(dtype=float)[spots])})
@@ -767,26 +791,26 @@ def _row_sets(obs: pd.DataFrame) -> dict[str, np.ndarray]:
 
 
 def evaluate_variants(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int = 1000,
-                      thresholds: dict[str, dict[str, float]] | None = None) -> pd.DataFrame:
+                      thresholds: dict[str, dict[str, float]] | None = None, head: str = "any") -> pd.DataFrame:
     """`evaluate_split` on every row set (column `rows`) and maturity definition (column `labels`): `condition` =
     the labels of this run, `sfl` = mature is a secondary follicle-like TLS. Under `sfl` only the rows that depend on
     maturity are reported (heads mature and 3-class), and only when the definition differs from the run's own.
     `thresholds` are passed on to `evaluate_split`: under `sfl` the cuts stay the ones fitted on the run's own
-    training labels, only the labels they are scored against change."""
+    training labels, only the labels they are scored against change. `head`: the head of a 1-D score."""
     probs = np.asarray(probs, dtype=float)
     own = obs["tls_mature"].to_numpy(dtype=float)
     frames = []
     for rows_name, keep in _row_sets(obs).items():
         view, p = obs[keep], probs[keep]
-        frames.append(evaluate_split(view, p, split, n_boot, thresholds).assign(rows=rows_name, labels="condition"))
+        frames.append(evaluate_split(view, p, split, n_boot, thresholds, head).assign(rows=rows_name, labels="condition"))
         for labels_name, column in MATURITY_LABELS.items():
-            if column not in obs or probs.ndim == 1:
+            if column not in obs or (probs.ndim == 1 and head == "any"):
                 continue
             other = obs[column].to_numpy(dtype=float)
             if np.array_equal(own[keep], other[keep], equal_nan=True):
                 continue
             relabelled = view.assign(tls_mature=other[keep], tls_three=three_class_label(view["tls_any"], other[keep]))
-            table = evaluate_split(relabelled, p, split, n_boot, thresholds)
+            table = evaluate_split(relabelled, p, split, n_boot, thresholds, head)
             frames.append(table[table["head"].isin(["mature", "3-class"])].assign(rows=rows_name, labels=labels_name))
     return pd.concat(frames, ignore_index=True)
 

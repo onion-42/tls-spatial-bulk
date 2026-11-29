@@ -32,3 +32,29 @@ def test_paired_delta_resamples_whole_groups():
 
     assert by_unit[0] == by_group[0]            # same point estimate
     assert (by_unit[1], by_unit[2]) != (by_group[1], by_group[2])  # different resampling unit -> different interval
+
+
+def test_cached_metrics_are_computed_once_and_read_back_unchanged(tmp_path):
+    import os
+    import pandas as pd
+
+    source = tmp_path / "lgbm_own.npz"
+    source.write_bytes(b"x")
+    path = tmp_path / "metrics" / "lgbm_own_student_test_b1000.pkl"
+    calls = []
+
+    def compute():
+        calls.append(1)
+        return pd.DataFrame({"block": ["bulk:all"], "auroc": [0.123456789012345678], "confusion": ["1/2/3"]})
+
+    first = compare_tabpfn.cached_metrics(path, [source], compute)
+    second = compare_tabpfn.cached_metrics(path, [source], compute)
+
+    assert len(calls) == 1
+    pd.testing.assert_frame_equal(first, second)
+
+    # predictions written after the metrics -> the cached table is stale and is computed again
+    later = path.stat().st_mtime + 10
+    os.utime(source, (later, later))
+    compare_tabpfn.cached_metrics(path, [source], compute)
+    assert len(calls) == 2

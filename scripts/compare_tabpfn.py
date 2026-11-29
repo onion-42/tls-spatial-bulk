@@ -35,7 +35,9 @@ The table carries the columns `rows` (all / qc_pass / no_low_depth) and `labels`
 `scripts/run_conditions.py` writes to its own results folder.
 
 Idempotent: the predictions of a finished family are cached in results/tabpfn/<family>.npz and reused on a re-run;
-delete that folder after changing the data, config.yaml or models/tls_model.pkl. With `--weights resample` the TabPFN
+delete that folder after changing the data, config.yaml or models/tls_model.pkl. The metrics of each family, role and
+split are cached in results/tabpfn/metrics/ (recomputed when the .npz or units.h5ad is newer), so a later step that
+rebuilds the table scores only the new families. The bootstrap uses `TLS_N_JOBS` / the Slurm cores (`evaluate.n_jobs`). With `--weights resample` the TabPFN
 fit rows are one weighted bootstrap draw (fixed seed): that noise is not part of the reported intervals.
 Log: results/compare_tabpfn.log. Needs notebooks 01-03 (data/processed, models/tls_model.pkl).
 """
@@ -85,6 +87,18 @@ def gpu_peak_gb() -> float:
 
 def cache_file(cache: Path, label: str, weights: str, suffix: str) -> Path:
     return cache / (f"{label}_{weights}{suffix}.npz" if label == "tabpfn" else f"{label}{suffix}.npz")
+
+
+def cached_metrics(path: Path, sources: list[Path], compute) -> pd.DataFrame:
+    """The metrics table pickled at `path` when it is newer than every file in `sources` (the predictions and the
+    units it was computed from); otherwise `compute()`, saved there. Each family is then scored once per condition,
+    not again by every later step that rebuilds the comparison table."""
+    if path.exists() and path.stat().st_mtime >= max(source.stat().st_mtime for source in sources):
+        return pd.read_pickle(path)
+    table = compute()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table.to_pickle(path)
+    return table
 
 
 def fit_family(family, B, names, obs, meta, cfg, selectors, weights, panels, heads=HEADS, roles=ROLES, own=True) -> dict:
@@ -319,11 +333,18 @@ def main() -> int:
             loaded = np.load(path)
             probs.update({(label, role): loaded[role] for role in ROLES})
     log.info("families in the table: %s", sorted({label for label, _ in probs}))
-    tables = [pipeline.evaluate_variants(obs, dummy, split, args.n_boot).assign(model="dummy", role="-") for split in SPLITS]
+    metrics_dir = cache / "metrics"
+    units_file = prepare._paths(cfg, ROOT)["processed"] / "units.h5ad"
+    tables = [cached_metrics(metrics_dir / f"dummy_{split}_b{args.n_boot}.pkl", [units_file],
+                             lambda split=split: pipeline.evaluate_variants(obs, dummy, split, args.n_boot))
+              .assign(model="dummy", role="-") for split in SPLITS]
     for (label, role), p in probs.items():
+        source = cache_file(cache, label, args.weights, suffix)
         for split in SPLITS:
             log.info("metrics %s %s on %s", label, role, split)
-            tables.append(pipeline.evaluate_variants(obs, p, split, args.n_boot).assign(model=label, role=role))
+            table = cached_metrics(metrics_dir / f"{source.stem}_{role}_{split}_b{args.n_boot}.pkl", [source, units_file],
+                                   lambda p=p, split=split: pipeline.evaluate_variants(obs, p, split, args.n_boot))
+            tables.append(table.assign(model=label, role=role))
     out = pd.concat(tables, ignore_index=True)
     key = ["split", "head", "block", "rows", "labels", "model", "role"]
     out = out[[*key, *[c for c in out.columns if c not in key]]]

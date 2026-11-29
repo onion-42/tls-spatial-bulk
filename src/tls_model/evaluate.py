@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pandas as pd
+from joblib import Parallel, delayed
 from scipy.stats import spearmanr
 from sklearn.metrics import (
     average_precision_score, balanced_accuracy_score, brier_score_loss, confusion_matrix, roc_auc_score,
@@ -20,25 +23,70 @@ METRICS = {
 CLASS_NAMES = ("none", "immature", "mature")
 
 
+PARALLEL_MIN_UNITS = 20_000  # smaller blocks are bootstrapped in this process: worker start-up would cost more
+
+
+def n_jobs() -> int:
+    """Worker processes for the bootstrap: env TLS_N_JOBS, else the Slurm allocation, else 1 (serial)."""
+    return max(1, int(os.environ.get("TLS_N_JOBS") or os.environ.get("SLURM_CPUS_PER_TASK") or 1))
+
+
+def _draw_stats(metrics: tuple, y, p, members, draws) -> list[tuple]:
+    """Metric values on the given draws (lists of member indices), in the order of the draws."""
+    out = []
+    for draw in draws:
+        idx = draw if members is None else np.concatenate([members[i] for i in draw])
+        out.append(tuple(metric(y[idx], p[idx]) for metric in metrics))
+    return out
+
+
+def _bootstrap(metrics: dict, y, p, groups=None, n_boot: int = N_BOOT, seed: int = 0) -> dict[str, tuple[float, float, float]]:
+    """{name: (point, lo, hi)} with percentile 95% CIs; with `groups`, whole groups (e.g. Visium sections) are
+    resampled. Every metric sees the same draws, so the numbers equal one `bootstrap_ci` call per metric: one
+    `default_rng(seed)` stream, draws holding a single class of `y` skipped, percentiles over the kept draws. Draws
+    are made here; on blocks of at least PARALLEL_MIN_UNITS units the metrics run in `n_jobs()` processes, in
+    contiguous chunks of the draws, so the order and the numbers do not depend on the number of workers."""
+    y, p = np.asarray(y), np.asarray(p)
+    points = {name: float(metric(y, p)) for name, metric in metrics.items()}
+    if groups is None:
+        members, member_of = None, np.arange(len(y))
+    else:
+        codes, member_of = np.unique(np.asarray(groups), return_inverse=True)
+        members = [np.flatnonzero(member_of == g) for g in range(len(codes))]
+    n_members = len(y) if members is None else len(members)
+    # Units of every class of y per member: a draw holds two classes iff no class holds all of its units.
+    _, y_code = np.unique(y, return_inverse=True)
+    class_counts = np.zeros((n_members, int(y_code.max()) + 1), dtype=np.int64)
+    np.add.at(class_counts, (member_of, y_code), 1)
+    sizes = class_counts.sum(axis=1)
+    rng = np.random.default_rng(seed)
+    draws = []
+    for _ in range(n_boot):
+        draw = rng.integers(0, n_members, n_members)
+        if class_counts[draw].sum(axis=0).max() < sizes[draw].sum():
+            draws.append(draw)
+    funcs = tuple(metrics.values())
+    workers = n_jobs()
+    if workers > 1 and len(y) >= PARALLEL_MIN_UNITS and len(draws) > 1:
+        chunks = [chunk for chunk in np.array_split(np.arange(len(draws)), workers) if len(chunk)]
+        parts = Parallel(n_jobs=len(chunks))(
+            delayed(_draw_stats)(funcs, y, p, members, [draws[i] for i in chunk]) for chunk in chunks)
+        stats = [row for part in parts for row in part]
+    else:
+        stats = _draw_stats(funcs, y, p, members, draws)
+    out = {}
+    for k, name in enumerate(metrics):
+        if not stats:
+            out[name] = (points[name], float("nan"), float("nan"))
+            continue
+        lo, hi = np.percentile([row[k] for row in stats], [2.5, 97.5])
+        out[name] = (points[name], float(lo), float(hi))
+    return out
+
+
 def bootstrap_ci(metric, y, p, groups=None, n_boot: int = N_BOOT, seed: int = 0) -> tuple[float, float, float]:
     """Point estimate and percentile 95% CI. With `groups`, whole groups (e.g. Visium sections) are resampled."""
-    y, p = np.asarray(y), np.asarray(p)
-    point = float(metric(y, p))
-    rng = np.random.default_rng(seed)
-    if groups is None:
-        members = [np.array([i]) for i in range(len(y))]
-    else:
-        groups = np.asarray(groups)
-        members = [np.flatnonzero(groups == g) for g in np.unique(groups)]
-    stats = []
-    for _ in range(n_boot):
-        idx = np.concatenate([members[i] for i in rng.integers(0, len(members), len(members))])
-        if len(np.unique(y[idx])) >= 2:
-            stats.append(metric(y[idx], p[idx]))
-    if not stats:
-        return point, float("nan"), float("nan")
-    lo, hi = np.percentile(stats, [2.5, 97.5])
-    return point, float(lo), float(hi)
+    return _bootstrap({"metric": metric}, y, p, groups, n_boot, seed)["metric"]
 
 
 def binary_metrics(y, p, groups=None, n_boot: int = N_BOOT, seed: int = 0) -> dict:
@@ -46,8 +94,7 @@ def binary_metrics(y, p, groups=None, n_boot: int = N_BOOT, seed: int = 0) -> di
     out = {"n": len(y), "n_pos": int(y.sum())}
     if len(np.unique(y)) < 2:
         return out
-    for name, metric in METRICS.items():
-        point, lo, hi = bootstrap_ci(metric, y, p, groups, n_boot, seed)
+    for name, (point, lo, hi) in _bootstrap(METRICS, y, p, groups, n_boot, seed).items():
         out.update({name: point, f"{name}_lo": lo, f"{name}_hi": hi})
     return out
 
@@ -89,8 +136,7 @@ def multiclass_metrics(y3, probs, groups=None, n_boot: int = N_BOOT, seed: int =
     out = {"n": len(y3), **{f"n_{name}": int((y3 == c).sum()) for c, name in enumerate(CLASS_NAMES)}}
     if len(np.unique(y3)) < 2:
         return out
-    for name, metric in MULTICLASS_METRICS.items():
-        point, lo, hi = bootstrap_ci(metric, y3, probs, groups, n_boot, seed)
+    for name, (point, lo, hi) in _bootstrap(MULTICLASS_METRICS, y3, probs, groups, n_boot, seed).items():
         out.update({name: point, f"{name}_lo": lo, f"{name}_hi": hi})
     for c, name in ((2, "mature"), (1, "immature")):
         positive = y3 == c

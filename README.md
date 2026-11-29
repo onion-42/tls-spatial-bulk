@@ -222,7 +222,8 @@ roles (`config.yaml`) and is retrained from its own unit table (`scripts/run_con
 | `qc_sfl_feat` | features: germinal-centre gene set `GC_maturity` + 500 robust highly variable genes |
 | `qc_sfl_feat_pen` | distillation with a hard-label penalty (λ = 1.0) on cohorts with an independent label |
 
-`saved_v1` is the earlier saved model scored without refit, only on rows it never saw. Every metric is reported on
+The model saved before this work (`saved_v1`) is not in the matrix: it needs genes (e.g. `ADIRF`) that today's gene
+panel no longer keeps, so it cannot be scored on the current unit table. Every metric is reported on
 all rows and on the rows that pass QC / without `low_depth` sections (`rows`), and for maturity also against the SFL
 definition (`labels`), so the conditions can be compared on the same rows and the same labels.
 
@@ -251,7 +252,6 @@ Limitations of this comparison:
   pathologist.
 - HookNet-TLS manual labels and the atlas labels are not independent for "any TLS" (Cohen's κ 0.97–1.00 on BLCA,
   KIRC, LUSC, `results/label_agreement_tcga.tsv`), so "both sources agree" removes almost nothing there.
-- `saved_v1` is scored only on rows outside its own training data, so its row counts are smaller.
 
 ## Data, splits and roles
 

@@ -9,7 +9,8 @@ Steps of one condition, in order (a failed step stops the later steps of that co
     prepare      notebooks/02_load_bulk.ipynb   unit table -> data/processed_<code>/
     train        notebooks/03_train.ipynb       CV, self-distillation, model -> models/<code>/, test metrics
     holdout      notebooks/04_predict_ood.ipynb holdout metrics
-    saved        scripts/score_saved_model.py   the model saved before this work, no refit (condition `base` only)
+    saved        scripts/score_saved_model.py   the model saved before this work, no refit (condition `base` only;
+                 opt-in: that model needs genes, e.g. ADIRF, that today's panel drops, so it is not a default step)
     baselines    scripts/score_baselines.py     dummy + published signatures
     families     scripts/compare_tabpfn.py --families logreg lgbm pca_logreg
     lightautoml  scripts/compare_tabpfn.py --families lightautoml       (own environment, time budget)
@@ -49,7 +50,7 @@ SCRIPTS = {
     "collect": ["scripts/compare_tabpfn.py", "--collect"],
 }
 STEPS = ("prepare", "train", "holdout", "saved", "baselines", "families", "lightautoml", "tabpfn", "collect")
-DEFAULT_STEPS = tuple(step for step in STEPS if step != "tabpfn")
+DEFAULT_STEPS = tuple(step for step in STEPS if step not in ("tabpfn", "saved"))  # GPU step; saved: see the docstring
 ONLY_IN = {"saved": ("base",)}  # step -> the conditions it belongs to
 ALWAYS = ("collect",)  # cheap steps that are repeated on every run (their inputs grow)
 log = logging.getLogger("run_conditions")

@@ -93,3 +93,8 @@ def test_saved_model_scores_only_rows_it_never_saw():
 
     # LUAD: only its old test patients; STAD: never fitted; BRCA train row: not scored at all; Visium holdout: kept
     assert keep.tolist() == [True, False, True, False, True]
+
+
+def test_saved_model_step_is_opt_in():
+    # the first-release model needs genes (ADIRF) that today's base panel drops; the row is left out (Nadja, 2026-11-29)
+    assert "saved" not in run_conditions.DEFAULT_STEPS and "tabpfn" not in run_conditions.DEFAULT_STEPS

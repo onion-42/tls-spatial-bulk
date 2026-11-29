@@ -217,7 +217,7 @@ named in the title [95% CI]; — = not evaluated. The F1 of mature TLS is the ma
 decision threshold fitted on training rows only (out-of-fold predictions of the train spots, pathologist-labelled
 distill bulk); test and holdout rows never move it. The row <code>every unit called positive</code> is the F1 a model
 gets for free: compare F1 values inside one table only, the level differs between blocks. CV rows: model and threshold
-both out of fold. <code>saved_v1</code> = the earlier saved model, scored only on rows it never saw.</p>"""]
+both out of fold.</p>"""]
     if summary.exists():
         parts.append(table(tsv(summary), "Conditions (results/condition_summary.tsv)"))
     for title, head, split, block, rows, labels, metric in model_matrix.VIEWS:

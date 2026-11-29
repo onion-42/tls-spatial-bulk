@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from tls_model import ablation, conditions, pipeline, prepare  # noqa: E402
-from tls_model.evaluate import binary_metrics  # noqa: E402
+from tls_model.evaluate import METRICS, bootstrap_ci  # noqa: E402
 from tls_model.features import GC_SIGNATURE  # noqa: E402
 
 FULL, PLAIN = "qc_sfl_feat", "qc_sfl"  # conditions: every new feature / none of them
@@ -47,7 +47,9 @@ log = logging.getLogger("cv_ablations")
 
 
 def score_rows(obs: pd.DataFrame, p: np.ndarray, rows: np.ndarray, base: dict) -> list[dict]:
-    """AUROC of `p` on `rows`, per source, label definition and unit size (patients resampled)."""
+    """AUROC of `p` on `rows`, per source, label definition and unit size (patients resampled). AUROC only, as it
+    is rank-based: the no-fit references pass raw scores (CR2 expression, a gene-set score), not probabilities, and
+    Brier would reject them. Same seed and draws as `binary_metrics`, so the AUROC values are the same."""
     out = []
     for source in sorted(obs.loc[rows, "source"].astype(str).unique()):
         for definition in DEFINITIONS:
@@ -56,9 +58,10 @@ def score_rows(obs: pd.DataFrame, p: np.ndarray, rows: np.ndarray, base: dict) -
                 mask = rows & (obs["source"] == source).to_numpy() & (obs["unit"] == unit).to_numpy() & ~np.isnan(y) & ~np.isnan(p)
                 if mask.sum() < 10 or len(np.unique(y[mask])) < 2:
                     continue
-                metrics = binary_metrics(y[mask], p[mask], obs["patient"].to_numpy()[mask], N_BOOT)
+                auroc, lo, hi = bootstrap_ci(METRICS["auroc"], y[mask].astype(int), p[mask],
+                                             obs["patient"].to_numpy()[mask], N_BOOT)
                 out.append({**base, "eval_source": source, "eval_labels": definition, "unit": unit,
-                            **{k: metrics[k] for k in ("n", "n_pos", "auroc", "auroc_lo", "auroc_hi")}})
+                            "n": int(mask.sum()), "n_pos": int(y[mask].sum()), "auroc": auroc, "auroc_lo": lo, "auroc_hi": hi})
     return out
 
 

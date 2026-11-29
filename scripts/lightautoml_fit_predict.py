@@ -43,6 +43,7 @@ def main() -> int:
     parser.add_argument("--input", help=".npz with X, y, w, groups, names")
     parser.add_argument("--smoke", action="store_true", help="fit and score a small synthetic problem, then exit")
     parser.add_argument("--score", action="append", default=[], metavar="MATRIX.npy=OUT.npy")
+    parser.add_argument("--oof", metavar="OUT.npy", help="write the out-of-fold predictions of the fit rows here")
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--cpu-limit", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
@@ -69,11 +70,14 @@ def smoke(args) -> int:
                  names=np.array([f"gene:{i}" for i in range(width)]))
         np.save(f"{tmp}/score.npy", X[:100])
         args.input, args.score, args.timeout = f"{tmp}/fit.npz", [f"{tmp}/score.npy={tmp}/p.npy"], min(args.timeout, 120)
+        args.oof = f"{tmp}/oof.npy"
         fit_and_score(args)
-        p = np.load(f"{tmp}/p.npy")
+        p, oof = np.load(f"{tmp}/p.npy"), np.load(f"{tmp}/oof.npy")
     agree = float(((p > 0.5) == (y[:100] == 1)).mean())
-    log.info("SMOKE OK: %d probabilities in [%.3f, %.3f], agreement with the fit labels %.2f", len(p), p.min(), p.max(), agree)
-    return 0 if len(p) == 100 and np.isfinite(p).all() else 1
+    oof_agree = float(((oof > 0.5) == (y == 1))[np.isfinite(oof)].mean())
+    log.info("SMOKE OK: %d probabilities in [%.3f, %.3f], agreement with the fit labels %.2f; out-of-fold: %d rows, "
+             "%d finite, agreement %.2f", len(p), p.min(), p.max(), agree, len(oof), int(np.isfinite(oof).sum()), oof_agree)
+    return 0 if len(p) == 100 and np.isfinite(p).all() and len(oof) == n and np.isfinite(oof).any() else 1
 
 
 def fit_and_score(args) -> int:
@@ -93,8 +97,16 @@ def fit_and_score(args) -> int:
     start = time.time()
     automl = TabularAutoML(task=Task("binary"), timeout=args.timeout, cpu_limit=args.cpu_limit,
                            reader_params={"cv": args.cv, "random_state": args.seed, "n_jobs": args.cpu_limit})
-    automl.fit_predict(frame, roles={"target": TARGET, "weights": WEIGHT, "group": GROUP}, verbose=1)
+    oof = automl.fit_predict(frame, roles={"target": TARGET, "weights": WEIGHT, "group": GROUP}, verbose=1)
     log.info("fit done in %.0f s", time.time() - start)
+    if args.oof:
+        # One value per fit row, in the order of the input: the prediction of the fold models that did not train on
+        # the row's group (patient). NaN where the time budget ended before the row's fold was fitted.
+        values = np.asarray(oof.data[:, 0], dtype=np.float64)
+        if len(values) != len(frame):
+            raise ValueError(f"{len(values)} out-of-fold predictions for {len(frame)} fit rows")
+        np.save(args.oof, values)
+        log.info("out-of-fold predictions: %d rows, %d finite -> %s", len(values), int(np.isfinite(values).sum()), args.oof)
 
     for pair in args.score:
         matrix_path, out_path = pair.split("=", 1)

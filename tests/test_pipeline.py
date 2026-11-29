@@ -173,7 +173,9 @@ def test_run_cv_returns_out_of_fold_scores():
     assert len(table) == 2
     assert np.isfinite(oof["enet|corr"][rows]).all()
     assert np.isnan(oof["enet|corr"][~rows]).all()
-    assert table.set_index("candidate").loc["enet|corr", "score"] > 0.7
+    best = table.set_index("candidate").loc["enet|corr"]
+    assert best["auroc_spot"] > 0.7
+    assert best["score"] == best["f1_spot"] and 0 < best["score"] <= 1  # candidates are ranked by the F1
 
 
 def test_visium_units_fill_genes_missing_from_a_section_with_zeros():
@@ -378,3 +380,132 @@ def test_use_local_tmp_points_temporary_files_into_the_repository(tmp_path, monk
 
     assert path == tmp_path / "results" / "tmp" / "123" and path.is_dir()
     assert os.environ["TMPDIR"] == str(path) and tempfile.gettempdir() == str(path)
+
+
+# ------------------------------------------------------------------------- F1: thresholds from training rows
+
+
+def _spot_obs(n=120):
+    """Train spots of 4 patients (one fold each), TLS in a third of them, half of the TLS mature."""
+    index = np.arange(n)
+    obs = pd.DataFrame({
+        "kind": "visium", "unit": "spot", "label_source": "pathologist", "cohort": "", "role": "train",
+        "split": "train", "patient": [f"p{i % 4}" for i in index], "tls_any": (index % 3 == 0).astype(int),
+        "tls_mature": np.where(index % 3 == 0, (index % 6 == 0).astype(float), np.nan),
+    })
+    obs["tls_three"] = pipeline.three_class_column(obs)
+    return obs, index % 4
+
+
+def test_oof_scores_with_folds_scores_by_the_crossfitted_f1():
+    obs, folds = _spot_obs()
+    rng = np.random.default_rng(0)
+    p = np.clip(0.2 * obs["tls_any"].to_numpy() + rng.uniform(size=len(obs)) * 0.8, 0, 1)  # classes overlap everywhere
+    mask = np.ones(len(obs), dtype=bool)
+
+    plain = pipeline.oof_scores(obs, "any", p, mask)
+    out = pipeline.oof_scores(obs, "any", p, mask, folds=folds)
+
+    assert out["auroc_spot"] == plain["auroc_spot"] and plain["score"] == plain["auroc_spot"]
+    assert out["score"] == out["f1_spot"] and 0 < out["f1_spot"] < 1
+    assert {"precision_spot", "recall_spot", "threshold_spot"} <= set(out)
+    # the natural prevalence is lower than the sampled one: false positives weigh more, so the F1 drops
+    rare = pipeline.oof_scores(obs, "any", p, mask, folds=folds, prior=0.02)
+    assert rare["f1_spot"] < out["f1_spot"] and rare["threshold_spot"] > out["threshold_spot"]
+
+
+def test_decision_thresholds_use_calibration_rows_only():
+    units = _units()
+    obs = units.obs
+    rng = np.random.default_rng(0)
+    p = np.clip(0.2 * obs["tls_any"].to_numpy() + rng.uniform(size=len(obs)) * 0.8, 0, 1)  # classes overlap everywhere
+
+    thresholds = pipeline.decision_thresholds(obs, "any", p, {})
+
+    assert set(thresholds) == {"spot", "bulk"} and all(0 < t < 1 for t in thresholds.values())
+    # the labels and the scores of test and holdout rows do not move a threshold
+    shuffled, p_other = obs.copy(), p.copy()
+    outside = ~pipeline.calibration_rows(obs, "any")
+    assert set(obs.loc[~outside, "role"]) <= {"train", "distill"}
+    assert {"test", "holdout"} <= set(obs.loc[outside, "role"])
+    shuffled.loc[outside, "tls_any"] = 1 - shuffled.loc[outside, "tls_any"]
+    p_other[outside] = rng.uniform(size=int(outside.sum()))
+    assert pipeline.decision_thresholds(shuffled, "any", p_other, {}) == thresholds
+    # the natural spot prevalence moves the spot threshold only
+    rare = pipeline.decision_thresholds(obs, "any", p, {"spot_prior": {"any": 0.01}})
+    assert rare["spot"] > thresholds["spot"] and rare["bulk"] == thresholds["bulk"]
+
+
+def test_decide_cuts_every_unit_by_the_thresholds_of_its_kind():
+    probs = pipeline.three_class(np.array([0.2, 0.6, 0.6, 0.6, 0.9]), np.array([0.9, 0.3, 0.7, 0.7, 0.9]))
+    kind = np.array(["spot", "spot", "spot", "bulk", "roi"])
+    thresholds = {"any": {"spot": 0.5, "bulk": 0.7}, "mature": {"spot": 0.5, "bulk": 0.5}}
+
+    labels = pipeline.decide(probs, kind, thresholds)
+
+    # below the `any` cut -> none; above it the `mature` cut splits immature / mature; a kind without a cut -> -1
+    assert labels.tolist() == [0, 1, 2, 0, -1]
+
+
+def test_evaluate_split_with_thresholds_adds_decision_metrics_and_keeps_the_rest():
+    units = _units()
+    obs = units.obs
+    y3 = obs["tls_three"].to_numpy(dtype=float)
+    rng = np.random.default_rng(1)
+    probs = rng.dirichlet(np.ones(3), len(obs))
+    known = ~np.isnan(y3)
+    probs[known, y3[known].astype(int)] += 1.0
+    probs /= probs.sum(axis=1, keepdims=True)
+    thresholds = {"any": {"spot": 0.5, "bulk": 0.5}, "mature": {"spot": 0.5, "bulk": 0.5}}
+
+    plain = pipeline.evaluate_split(obs, probs, "test", n_boot=20)
+    table = pipeline.evaluate_split(obs, probs, "test", n_boot=20, thresholds=thresholds)
+
+    assert "f1" not in plain.columns and len(table) == len(plain)
+    pd.testing.assert_frame_equal(table[plain.columns], plain)
+    spots = table[table["block"] == "visium:spots"].set_index("head")
+    assert 0 <= spots.loc["mature", "f1"] <= 1 and 0 <= spots.loc["any", "recall"] <= 1
+    assert 0 < spots.loc["any", "f1_all_positive"] < 1
+    assert 0 <= spots.loc["3-class", "f1_mature"] <= 1 and 0 <= spots.loc["3-class", "weighted_f1"] <= 1
+    # only the head with thresholds gets them; a 1-D P(TLS) works too
+    any_only = pipeline.evaluate_split(obs, 1 - probs[:, 0], "test", n_boot=20, thresholds={"any": {"spot": 0.5}})
+    by_block = any_only.set_index("block")
+    assert np.isfinite(by_block.loc["visium:spots", "f1"]) and np.isnan(by_block.loc["bulk:all", "f1"])
+
+
+def test_decide_marks_a_unit_without_a_prediction_as_unknown():
+    probs = pipeline.three_class(np.array([0.2, 0.6, 0.9]), np.array([0.9, 0.3, 0.9]))
+    probs[1] = np.nan
+    thresholds = {"any": {"spot": 0.5}, "mature": {"spot": 0.5}}
+
+    assert pipeline.decide(probs, np.array(["spot"] * 3), thresholds).tolist() == [0, -1, 2]
+
+
+def test_oof_scores_report_the_all_positive_f1_and_skip_spots_without_a_prediction():
+    obs, folds = _spot_obs()
+    rng = np.random.default_rng(0)
+    p = np.clip(0.2 * obs["tls_any"].to_numpy() + rng.uniform(size=len(obs)) * 0.8, 0, 1)
+    mask = np.ones(len(obs), dtype=bool)
+
+    out = pipeline.oof_scores(obs, "any", p, mask, folds=folds)
+    rare = pipeline.oof_scores(obs, "any", p, mask, folds=folds, prior=0.02)
+
+    assert np.isclose(out["f1_all_positive_spot"], 2 * (1 / 3) / (1 + 1 / 3))  # a third of the spots carry a TLS
+    assert np.isclose(rare["f1_all_positive_spot"], 2 * 0.02 / 1.02)  # at the natural prevalence
+    holed = p.copy()
+    holed[1] = np.nan  # a non-TLS spot the model could not score
+    kept = np.arange(len(obs)) != 1
+    expected = pipeline.oof_scores(obs[kept], "any", p[kept], mask[kept], folds=folds[kept])
+    assert pipeline.oof_scores(obs, "any", holed, mask, folds=folds) == expected
+
+
+def test_crossfit_three_scores_without_a_labelled_spot_are_nan_not_missing():
+    obs, folds = _spot_obs()
+    probs = pipeline.three_class(np.full(len(obs), 0.5), np.full(len(obs), 0.5))
+
+    out = pipeline.crossfit_three_scores(obs.assign(tls_three=np.nan), probs, folds)
+
+    assert {"f1_mature_spot", "macro_f1_spot", "weighted_f1_spot", "f1_mature_all_positive_spot"} <= set(out)
+    assert all(np.isnan(value) for value in out.values())
+    scored = pipeline.crossfit_three_scores(obs, probs, folds)
+    assert np.isclose(scored["f1_mature_all_positive_spot"], 2 * (1 / 6) / (1 + 1 / 6))  # a sixth of the spots is mature

@@ -36,7 +36,7 @@ def main() -> None:
     probs = pipeline.predict_three_in_chunks(units, meta, saved["variant"], saved)
     p = dict(zip(("any", "mature"), pipeline.heads_from_three(probs)))
 
-    test = pipeline.evaluate_split(obs, probs, "test")
+    test = pipeline.evaluate_split(obs, probs, "test", thresholds=saved.get("thresholds"))  # fitted in notebook 03
     results = ROOT / cfg["paths"]["results"]
     test.to_csv(results / "test_metrics.tsv", sep="\t", index=False)
     logging.info("\n%s", evaluate.metrics_table(test.to_dict("records")).to_string())

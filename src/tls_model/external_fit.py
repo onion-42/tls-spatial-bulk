@@ -29,10 +29,13 @@ def write_fit_input(path: Path, X: np.ndarray, y: np.ndarray, w: np.ndarray, gro
 
 
 def command(script: Path, fit_input: Path, scores: list[tuple[Path, Path]], timeout: int, cpu_limit: int,
-            seed: int) -> list[str]:
-    """Command line of the stand-alone script; `scores` = (matrix to score, where its probabilities go)."""
+            seed: int, oof: Path | None = None) -> list[str]:
+    """Command line of the stand-alone script; `scores` = (matrix to score, where its probabilities go); `oof` =
+    where the out-of-fold predictions of the fit rows go (the model's own cross-validation, grouped by patient)."""
     cmd = ["uv", "run", "--script", str(script), "--input", str(fit_input), "--timeout", str(timeout),
            "--cpu-limit", str(cpu_limit), "--seed", str(seed)]
+    if oof is not None:
+        cmd += ["--oof", str(oof)]
     for matrix, out in scores:
         cmd += ["--score", f"{matrix}={out}"]
     return cmd
@@ -50,9 +53,10 @@ def read_predictions(path: Path, n_rows: int, how_to_run: str) -> np.ndarray:
 
 
 def fit_predict(script: Path, fit_input: Path, scores: list[tuple[Path, Path, int]], timeout: int, cpu_limit: int,
-                seed: int) -> list[np.ndarray]:
-    """Run the script and read its predictions; `scores` = (matrix, output, number of rows)."""
-    cmd = command(script, fit_input, [(matrix, out) for matrix, out, _ in scores], timeout, cpu_limit, seed)
+                seed: int, oof: Path | None = None) -> list[np.ndarray]:
+    """Run the script and read its predictions; `scores` = (matrix, output, number of rows). With `oof` the script
+    also writes the out-of-fold predictions of the fit rows there (read them with `read_predictions`)."""
+    cmd = command(script, fit_input, [(matrix, out) for matrix, out, _ in scores], timeout, cpu_limit, seed, oof)
     log.info("external fit: %s", " ".join(cmd))
     done = subprocess.run(cmd, capture_output=True, text=True)
     if done.returncode != 0:

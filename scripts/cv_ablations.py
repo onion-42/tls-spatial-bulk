@@ -12,7 +12,12 @@ condition `qc_sfl_feat` has `cv_stage_a.tsv` (step `train`).
    aggregates). Plus `transfer:<A>-><B>`: fitted on cohort A, scored on cohort B (does maturity transfer?), and two
    references without any fit: the expression of CR2 and the score of the germinal-centre gene set.
    Feature sets: `none` (labels only) and `gc` (labels + the germinal-centre gene set).
+   Columns: AUROC and F1 with 95 % CIs (patients resampled). The F1 threshold of a fold is fitted on the other
+   folds of the same row set, against the labels the row is scored with (`evaluate.crossfit_decisions`): every
+   row gets its best cut for the target, none sees the label of a unit it cuts.
 2. New features (`cv_feature_ablation.tsv`), heads any and mature (labels sfl): none / gc / hvg / both.
+   Columns: the CV scores of `pipeline.run_cv` (`f1_spot` = the selection score, model and threshold out of
+   fold, at the natural spot prevalence; `auroc_spot`) with 95 % CIs (patients resampled).
 
 Every feature set is a column subset of the unit table of `qc_sfl_feat`; signature scores are computed once on its
 gene set, so `none` approximates the condition `qc_sfl` (it is not a separate prepare run).
@@ -34,7 +39,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from tls_model import ablation, conditions, pipeline, prepare  # noqa: E402
-from tls_model.evaluate import METRICS, bootstrap_ci  # noqa: E402
+from tls_model.evaluate import (  # noqa: E402
+    DECISION_METRICS, METRICS, bootstrap_ci, crossfit_decisions, prf, prior_weights, weighted_f1_ci,
+)
 from tls_model.features import GC_SIGNATURE  # noqa: E402
 
 FULL, PLAIN = "qc_sfl_feat", "qc_sfl"  # conditions: every new feature / none of them
@@ -46,11 +53,14 @@ N_BOOT = 300
 log = logging.getLogger("cv_ablations")
 
 
-def score_rows(obs: pd.DataFrame, p: np.ndarray, rows: np.ndarray, base: dict) -> list[dict]:
-    """AUROC of `p` on `rows`, per source, label definition and unit size (patients resampled). AUROC only, as it
-    is rank-based: the no-fit references pass raw scores (CR2 expression, a gene-set score), not probabilities, and
-    Brier would reject them. Same seed and draws as `binary_metrics`, so the AUROC values are the same."""
+def score_rows(obs: pd.DataFrame, p: np.ndarray, rows: np.ndarray, base: dict, folds: np.ndarray | None = None) -> list[dict]:
+    """AUROC of `p` on `rows`, per source, label definition and unit size (patients resampled). No Brier: the
+    no-fit references pass raw scores (CR2 expression, a gene-set score), not probabilities, and Brier would reject
+    them. Same seed and draws as `binary_metrics`, so the AUROC values are the same. With `folds` (CV fold of every
+    unit) also F1, precision and recall: the threshold of a fold is fitted on the other folds of the same row set
+    (NaN when the row set lies in one fold), and `f1_all_positive` = the F1 of calling every unit mature."""
     out = []
+    patient = obs["patient"].to_numpy()
     for source in sorted(obs.loc[rows, "source"].astype(str).unique()):
         for definition in DEFINITIONS:
             y = obs[f"tls_mature_{definition}"].to_numpy(dtype=float)
@@ -58,11 +68,32 @@ def score_rows(obs: pd.DataFrame, p: np.ndarray, rows: np.ndarray, base: dict) -
                 mask = rows & (obs["source"] == source).to_numpy() & (obs["unit"] == unit).to_numpy() & ~np.isnan(y) & ~np.isnan(p)
                 if mask.sum() < 10 or len(np.unique(y[mask])) < 2:
                     continue
-                auroc, lo, hi = bootstrap_ci(METRICS["auroc"], y[mask].astype(int), p[mask],
-                                             obs["patient"].to_numpy()[mask], N_BOOT)
-                out.append({**base, "eval_source": source, "eval_labels": definition, "unit": unit,
-                            "n": int(mask.sum()), "n_pos": int(y[mask].sum()), "auroc": auroc, "auroc_lo": lo, "auroc_hi": hi})
+                labels = y[mask].astype(int)
+                auroc, lo, hi = bootstrap_ci(METRICS["auroc"], labels, p[mask], patient[mask], N_BOOT)
+                row = {**base, "eval_source": source, "eval_labels": definition, "unit": unit,
+                       "n": int(mask.sum()), "n_pos": int(labels.sum()), "auroc": auroc, "auroc_lo": lo, "auroc_hi": hi}
+                if folds is not None:
+                    row.update(dict.fromkeys(("f1", "f1_lo", "f1_hi", "precision", "recall"), float("nan")))
+                    row["f1_all_positive"] = 2 * labels.mean() / (1 + labels.mean())
+                    if len(np.unique(folds[mask])) > 1:
+                        decisions = crossfit_decisions(labels, p[mask], folds[mask])
+                        row["f1"], row["f1_lo"], row["f1_hi"] = bootstrap_ci(DECISION_METRICS["f1"], labels, decisions.astype(int),
+                                                                             patient[mask], N_BOOT)
+                        row["precision"], row["recall"], _ = prf(labels, decisions)
+                out.append(row)
     return out
+
+
+def spot_intervals(obs: pd.DataFrame, head: str, p: np.ndarray, folds: np.ndarray, prior: float | None) -> dict:
+    """95 % CIs (patients resampled) of the two CV scores of `pipeline.oof_scores` on the train spots: `auroc_spot`
+    and `f1_spot` (threshold out of fold, rows weighted back to the natural prevalence `prior`)."""
+    spots = pipeline.train_rows(obs, head) & (obs["unit"] == "spot").to_numpy() & np.isfinite(p)
+    y = obs[pipeline.HEAD_LABEL[head]].to_numpy(dtype=float)[spots].astype(int)
+    patient, weights = obs["patient"].to_numpy()[spots], prior_weights(y, prior)
+    _, auroc_lo, auroc_hi = bootstrap_ci(METRICS["auroc"], y, p[spots], patient, N_BOOT)
+    decisions = crossfit_decisions(y, p[spots], folds[spots], weights)
+    _, f1_lo, f1_hi = weighted_f1_ci(y, decisions, weights, patient, N_BOOT)
+    return {"auroc_spot_lo": auroc_lo, "auroc_spot_hi": auroc_hi, "f1_spot_lo": f1_lo, "f1_spot_hi": f1_hi}
 
 
 def maturity_table(B, names, obs, meta, cv, columns: dict[str, np.ndarray]) -> pd.DataFrame:
@@ -70,6 +101,7 @@ def maturity_table(B, names, obs, meta, cv, columns: dict[str, np.ndarray]) -> p
     legacy_sources = ablation.sources_with_labels(obs[train], "legacy")
     label_sets = {"legacy": ("legacy", None), "sfl_same_cohorts": ("sfl", legacy_sources), "sfl": ("sfl", None)}
     name = pipeline.candidate_name(CANDIDATE)
+    folds = pipeline.patient_folds(obs, cv["n_folds"], cv["seed"])  # the folds of run_cv, the same for every label set
     rows = []
     for features in ("none", "gc"):
         keep = columns[features]
@@ -79,7 +111,7 @@ def maturity_table(B, names, obs, meta, cv, columns: dict[str, np.ndarray]) -> p
             log.info("maturity CV: features %s, train labels %s (%d labelled train units)", features, label_set,
                      int(pipeline.train_rows(view, "mature").sum()))
             _, oof, _ = pipeline.run_cv(Bf, names_f, view, "mature", [CANDIDATE], meta, **cv)
-            rows += score_rows(obs, oof[name], train, {"features": features, "train_labels": label_set, "protocol": "cv"})
+            rows += score_rows(obs, oof[name], train, {"features": features, "train_labels": label_set, "protocol": "cv"}, folds)
         view = ablation.maturity_view(obs, "sfl")
         labelled = pipeline.train_rows(view, "mature")
         sources = sorted(obs.loc[labelled, "source"].astype(str).unique())
@@ -92,11 +124,11 @@ def maturity_table(B, names, obs, meta, cv, columns: dict[str, np.ndarray]) -> p
             model.fit(X, names_f, y, w)
             p = np.full(len(obs), np.nan)
             p[other] = model.predict_proba(Bf[other], names_f)
-            rows += score_rows(obs, p, other, {"features": features, "train_labels": "sfl", "protocol": f"transfer:{fit_source}"})
+            rows += score_rows(obs, p, other, {"features": features, "train_labels": "sfl", "protocol": f"transfer:{fit_source}"}, folds)
     for label, column in REFERENCES.items():
         if column in names:
             rows += score_rows(obs, B[:, names.index(column)].astype(float), train,
-                               {"features": label, "train_labels": "-", "protocol": "no fit"})
+                               {"features": label, "train_labels": "-", "protocol": "no fit"}, folds)
         else:
             log.warning("%s: column %s is not in the feature matrix", label, column)
     return pd.DataFrame(rows)
@@ -104,15 +136,19 @@ def maturity_table(B, names, obs, meta, cv, columns: dict[str, np.ndarray]) -> p
 
 def feature_table(B, names, obs, meta, cv, columns: dict[str, np.ndarray]) -> pd.DataFrame:
     view = ablation.maturity_view(obs, "sfl")
+    name = pipeline.candidate_name(CANDIDATE)
+    folds = pipeline.patient_folds(view, cv["n_folds"], cv["seed"])  # the folds of run_cv
     rows = []
     for variant in ablation.VARIANTS:
         keep = columns[variant]
         Bf, names_f = B[:, keep], [n for n, k in zip(names, keep) if k]
         for head in ("any", "mature"):
             log.info("feature CV: %s, head %s, %d columns", variant, head, int(keep.sum()))
-            table, _, _ = pipeline.run_cv(Bf, names_f, view, head, [CANDIDATE], meta, **cv)
+            table, oof, _ = pipeline.run_cv(Bf, names_f, view, head, [CANDIDATE], meta, **cv)
             rows.append({"features": variant, "head": head, "columns": int(keep.sum()),
-                         "genes": int(sum(n.startswith("gene:") for n in names_f)), **table.iloc[0].drop(["family", "selector"]).to_dict()})
+                         "genes": int(sum(n.startswith("gene:") for n in names_f)),
+                         **table.iloc[0].drop(["family", "selector"]).to_dict(),
+                         **spot_intervals(view, head, oof[name], folds, meta.get("spot_prior", {}).get(head))})
     return pd.DataFrame(rows)
 
 

@@ -203,7 +203,7 @@ within-cohort z-scoring and cohort strata remove from the outcome models.</p>
 
 
 def conditions_section() -> str:
-    """Model × condition AUROC tables from results/model_matrix.tsv (scripts/build_model_matrix.py)."""
+    """Model × condition tables (F1, AUPRC, AUROC) from results/model_matrix.tsv (scripts/build_model_matrix.py)."""
     path = RES / "model_matrix.tsv"
     if not path.exists():
         return "<p>Not built yet: run <code>scripts/build_model_matrix.py</code> after the condition runs.</p>"
@@ -212,12 +212,16 @@ def conditions_section() -> str:
     matrix = tsv(path)
     summary = RES / "condition_summary.tsv"
     parts = ["""<p>Five training conditions; each changes one thing against the previous one (spot QC, maturity = SFL,
-germinal-centre gene set + 500 robust highly variable genes, hard-label penalty in distillation). Cells: AUROC [95% CI];
-— = not evaluated. <code>saved_v1</code> = the earlier saved model, scored only on rows it never saw.</p>"""]
+germinal-centre gene set + 500 robust highly variable genes, hard-label penalty in distillation). Cells: the metric
+named in the title [95% CI]; — = not evaluated. The F1 of mature TLS is the main metric and comes first. Every F1 uses a
+decision threshold fitted on training rows only (out-of-fold predictions of the train spots, pathologist-labelled
+distill bulk); test and holdout rows never move it. The row <code>every unit called positive</code> is the F1 a model
+gets for free: compare F1 values inside one table only, the level differs between blocks. CV rows: model and threshold
+both out of fold. <code>saved_v1</code> = the earlier saved model, scored only on rows it never saw.</p>"""]
     if summary.exists():
         parts.append(table(tsv(summary), "Conditions (results/condition_summary.tsv)"))
-    for title, head, split, block, rows, labels in model_matrix.VIEWS:
-        wide = model_matrix.wide(matrix, head, split, block, rows, labels)
+    for title, head, split, block, rows, labels, metric in model_matrix.VIEWS:
+        wide = model_matrix.wide(matrix, head, split, block, rows, labels, metric=metric)
         if len(wide):
             parts.append(table(wide, f"{title} (rows: {rows}, labels: {labels})"))
     return "\n".join(parts)

@@ -22,7 +22,10 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from tls_model.evaluate import binary_metrics, macro_ovr_auroc, multiclass_metrics, section_spearman
+from tls_model.evaluate import (
+    binary_metrics, class_scores, crossfit_f1, f1_threshold, macro_ovr_auroc, multiclass_metrics, prf, prior_weights,
+    section_spearman,
+)
 from tls_model.features import FeatureSpace, ssgsea
 from tls_model.labels import three_class_label
 from tls_model.models import EPS, PCA_COMPONENTS, HeadModel, PlattCalibrator, auroc, three_class
@@ -304,14 +307,19 @@ def _within_cohort_auroc(cohorts: np.ndarray, y: np.ndarray, p: np.ndarray) -> f
     return float(np.mean(values)) if values else np.nan
 
 
-def oof_scores(obs: pd.DataFrame, head: str, p: np.ndarray, mask: np.ndarray, prev_excluded=()) -> dict:
-    """CV selection score = mean of bulk within-cohort AUROC (pathologist rows) and Visium spot AUROC (k = 1).
-    Bulk rows are absent from the gold train set since the distillation design; the columns stay for the tables."""
+def oof_scores(obs: pd.DataFrame, head: str, p: np.ndarray, mask: np.ndarray, prev_excluded=(), folds=None,
+               prior: float | None = None) -> dict:
+    """CV scores of one binary head. With `folds` (CV fold of every unit) the selection score is `f1_spot`: the F1
+    of the positive class on the train spots (k = 1), where the model has not seen the unit and the threshold has
+    not either (`evaluate.crossfit_f1`), weighted back to the natural spot prevalence `prior`; `threshold_spot` is
+    the threshold fitted on all train spots. Without `folds` the score is the AUROC: mean of the bulk
+    within-cohort AUROC (pathologist rows) and the Visium spot AUROC. Bulk rows are absent from the gold train set
+    since the distillation design; the columns stay for the tables."""
     y = obs[HEAD_LABEL[head]].to_numpy(dtype=float)
     cohorts = obs["cohort"].astype(str).to_numpy()
     is_path = (obs["label_source"] == "pathologist").to_numpy()
     bulk = mask & is_path & (obs["kind"] == "bulk").to_numpy()
-    spots = mask & (obs["unit"] == "spot").to_numpy()
+    spots = mask & (obs["unit"] == "spot").to_numpy() & np.isfinite(p)
     clean = bulk & ~np.isin(cohorts, list(prev_excluded))
     out = {
         "auroc_bulk": _within_cohort_auroc(cohorts[bulk], y[bulk], p[bulk]) if bulk.any() else np.nan,
@@ -320,17 +328,79 @@ def oof_scores(obs: pd.DataFrame, head: str, p: np.ndarray, mask: np.ndarray, pr
         "auroc_bulk_not_prev_cohorts": _within_cohort_auroc(cohorts[clean], y[clean], p[clean]) if clean.any() else np.nan,
     }
     out["score"] = float(np.nanmean([out["auroc_bulk"], out["auroc_spot"]]))
+    if folds is not None and len(np.unique(y[spots])) == 2:
+        fitted = crossfit_f1(y[spots], p[spots], np.asarray(folds)[spots], prior_weights(y[spots], prior))
+        out.update({f"{name}_spot": value for name, value in fitted.items()})
+        out["score"] = out["f1_spot"]
     return out
 
 
-def oof_scores_three(obs: pd.DataFrame, probs: np.ndarray, mask: np.ndarray) -> dict:
-    """CV selection score of the direct 3-class form: macro one-vs-rest AUROC on train spots (k = 1)."""
+def kind_thresholds(kind: np.ndarray, by_kind: dict[str, float]) -> np.ndarray:
+    """Decision threshold of every unit from its calibration kind; NaN for a kind without one."""
+    out = np.full(len(kind), np.nan)
+    for name, threshold in by_kind.items():
+        out[kind == name] = threshold
+    return out
+
+
+def decide(probs: np.ndarray, kind: np.ndarray, thresholds: dict[str, dict[str, float]]) -> np.ndarray:
+    """Class per unit from (n, 3) probabilities and the thresholds {head: {calibration kind: t}}: 0 no TLS when
+    P(TLS) is below the `any` threshold, else 2 mature when P(mature | TLS) reaches the `mature` threshold, else
+    1 immature; -1 where the unit's kind lacks a threshold or the unit has no prediction."""
+    probs = np.asarray(probs, dtype=float)
+    p_any, p_mature = heads_from_three(probs)
+    t_any, t_mature = (kind_thresholds(kind, thresholds.get(head, {})) for head in ("any", "mature"))
+    labels = np.where(p_any < t_any, 0, np.where(p_mature >= t_mature, 2, 1))
+    labels[np.isnan(t_any) | np.isnan(t_mature) | ~np.isfinite(probs).all(axis=1)] = -1
+    return labels
+
+
+THREE_SPOT_SCORES = ("f1_mature", "precision_mature", "recall_mature", "macro_f1", "weighted_f1", "f1_mature_all_positive")
+
+
+def crossfit_three_scores(obs: pd.DataFrame, probs: np.ndarray, folds: np.ndarray, priors: dict | None = None,
+                          rows: np.ndarray | None = None) -> dict:
+    """`evaluate.class_scores` of 3-class probabilities on the gold train spots (keys end in `_spot`), with the
+    thresholds out of fold: the `any` and `mature` thresholds of a fold are fitted on the labelled spots of the
+    other folds, then `decide` rules. Scored on the spots with a known 3-class label, weighted back to the natural
+    TLS prevalence (`priors` = {head: natural prevalence}), plus `f1_mature_all_positive_spot` = the F1 of calling
+    every such spot mature. All NaN when no such spot exists."""
+    probs, folds, priors = np.asarray(probs, dtype=float), np.asarray(folds), priors or {}
+    spots = (obs["unit"] == "spot").to_numpy() & (folds >= 0) & np.isfinite(probs).all(axis=1)
+    if rows is not None:
+        spots &= rows
+    heads = dict(zip(("any", "mature"), heads_from_three(probs)))
+    called = {head: np.zeros(len(obs), dtype=bool) for head in heads}
+    for head, p in heads.items():
+        y = obs[HEAD_LABEL[head]].to_numpy(dtype=float)
+        labelled = spots & train_rows(obs, head)
+        for fold in np.unique(folds[spots]):
+            rest, held = labelled & (folds != fold), spots & (folds == fold)
+            if (y[rest] == 1).any():
+                called[head][held] = p[held] >= f1_threshold(y[rest], p[rest], prior_weights(y[rest], priors.get(head)))
+    labels = np.where(~called["any"], 0, np.where(called["mature"], 2, 1))
+    y3 = obs["tls_three"].to_numpy(dtype=float)
+    known = spots & ~np.isnan(y3)
+    if not known.any():
+        return {f"{name}_spot": np.nan for name in THREE_SPOT_SCORES}
+    weights = prior_weights(y3[known] > 0, priors.get("any"))
+    scores = class_scores(y3[known], labels[known], weights)
+    scores["f1_mature_all_positive"] = prf(y3[known] == 2, np.ones(int(known.sum()), dtype=bool), weights)[2]
+    return {f"{name}_spot": scores[name] for name in THREE_SPOT_SCORES}
+
+
+def oof_scores_three(obs: pd.DataFrame, probs: np.ndarray, mask: np.ndarray, folds=None, priors: dict | None = None) -> dict:
+    """CV scores of the direct 3-class form on train spots (k = 1). With `folds` the selection score is
+    `f1_mature_spot` (`crossfit_three_scores`); without them the macro one-vs-rest AUROC."""
     y3 = obs["tls_three"].to_numpy(dtype=float)
     spots = mask & (obs["unit"] == "spot").to_numpy() & ~np.isnan(y3)
     metrics = multiclass_metrics(y3[spots], probs[spots], n_boot=0)
     out = {"macro_auroc": metrics.get("macro_auroc", np.nan), "balanced_accuracy": metrics.get("balanced_accuracy", np.nan),
            "auroc_mature_vs_rest": metrics.get("auroc_mature_vs_rest", np.nan)}
     out["score"] = out["macro_auroc"]
+    if folds is not None:
+        out.update(crossfit_three_scores(obs, probs, folds, priors))
+        out["score"] = out.get("f1_mature_spot", np.nan)
     return out
 
 
@@ -338,7 +408,9 @@ def run_cv(B, names, obs, head, candidates, meta, n_folds, seed, n_panel, n_pair
            predict_rows: np.ndarray | None = None, pseudo: PseudoLabels | None = None):
     """Grouped CV over train patients.
 
-    Returns (table sorted by score, {candidate: out-of-fold p}, {candidate: fold predictions}). `predict_rows`
+    Returns (table sorted by score, {candidate: out-of-fold p}, {candidate: fold predictions}). The score is an F1
+    with thresholds fitted out of fold (`oof_scores`, `oof_scores_three`), at the natural spot prevalence
+    `meta["spot_prior"]`. `predict_rows`
     (e.g. the distill rows) are scored by every fold model -> fold predictions of shape (n_folds, n[, 3]), NaN
     elsewhere; None when not requested. `pseudo` adds the distill rows to every fold's fit set (student CV)."""
     rows = train_rows(obs, head)
@@ -350,6 +422,7 @@ def run_cv(B, names, obs, head, candidates, meta, n_folds, seed, n_panel, n_pair
     distill_fold = distill_folds(obs, n_folds, seed) if penalised else np.full(len(obs), -1)
     n_classes = len(HEAD_CLASSES[head])
     shape = (len(obs),) if n_classes == 2 else (len(obs), n_classes)
+    priors = meta.get("spot_prior", {})
     selections: dict[tuple, tuple] = {}
     table, oof, fold_pred = [], {}, {}
     for candidate in candidates:
@@ -375,7 +448,8 @@ def run_cv(B, names, obs, head, candidates, meta, n_folds, seed, n_panel, n_pair
             if fp is not None:
                 fp[fold][predict_rows] = model.predict_proba(B[predict_rows], names)
         oof[name], fold_pred[name] = p, fp
-        scores = oof_scores_three(obs, p, rows) if head == "three" else oof_scores(obs, head, p, rows, prev_excluded)
+        scores = (oof_scores_three(obs, p, rows, folds_all, priors) if head == "three"
+                  else oof_scores(obs, head, p, rows, prev_excluded, folds_all, priors.get(head)))
         row = {"candidate": name, **candidate, **scores, "seconds": round(time.time() - start, 1)}
         log.info("CV %s %s: %s", head, name, {k: round(v, 3) for k, v in row.items() if isinstance(v, float)})
         table.append(row)
@@ -388,8 +462,10 @@ def best_candidate(table: pd.DataFrame) -> dict:
     return {"family": row["family"], "selector": None if row["selector"] in (None, "-") or pd.isna(row["selector"]) else row["selector"]}
 
 
-def compare_forms(obs: pd.DataFrame, forms: dict[str, np.ndarray], n_boot: int = 200) -> pd.DataFrame:
-    """Out-of-fold comparison of the forms (hierarchy = product of the two heads, direct = 3-class model).
+def compare_forms(obs: pd.DataFrame, forms: dict[str, np.ndarray], n_boot: int = 200, folds=None,
+                  priors: dict | None = None) -> pd.DataFrame:
+    """Out-of-fold comparison of the forms (hierarchy = product of the two heads, direct = 3-class model). With
+    `folds` (CV fold of every unit) also `crossfit_three_scores` on the train spots every form has predictions for.
 
     3-class metrics on the gold train units with a known 3-class label, plus `auroc_tls_all_spots` = AUROC of
     P(TLS) = 1 − P(no TLS) on every train spot, maturity known or not (the units with a known 3-class label leave
@@ -404,19 +480,24 @@ def compare_forms(obs: pd.DataFrame, forms: dict[str, np.ndarray], n_boot: int =
         spots &= finite
     groups = obs["patient"].to_numpy()[mask]
     rows = [{"form": name, **multiclass_metrics(y3[mask], probs[mask], groups, n_boot),
-             "auroc_tls_all_spots": auroc(y_any[spots], 1.0 - probs[spots, 0]), "n_all_spots": int(spots.sum())}
+             "auroc_tls_all_spots": auroc(y_any[spots], 1.0 - probs[spots, 0]), "n_all_spots": int(spots.sum()),
+             **(crossfit_three_scores(obs, probs, folds, priors, rows=spots) if folds is not None else {})}
             for name, probs in forms.items()]
     return pd.DataFrame(rows)
 
 
 def choose_form(forms: pd.DataFrame) -> str:
     """Deployed form: the hierarchy (calibrated heads, learns from every TLS spot) unless the direct 3-class model
-    beats it on both the 3-class macro AUROC and P(TLS) on all train spots."""
+    beats it on both the F1 of the mature class (`f1_mature_spot`, thresholds out of fold) and P(TLS) on all train
+    spots."""
     by_form = forms.set_index("form")
     if "direct" not in by_form.index or "hierarchy" not in by_form.index:
         return "hierarchy"
     direct, hierarchy = by_form.loc["direct"], by_form.loc["hierarchy"]
-    wins_both = (direct["macro_auroc"] > hierarchy["macro_auroc"]) and (direct["auroc_tls_all_spots"] > hierarchy["auroc_tls_all_spots"])
+    if "f1_mature_spot" not in by_form:  # no fold assignment given: nothing to compare the forms on
+        return "hierarchy"
+    # an unknown F1 (NaN: no train spot with a 3-class label) compares False, so the hierarchy stays
+    wins_both = (direct["f1_mature_spot"] > hierarchy["f1_mature_spot"]) and (direct["auroc_tls_all_spots"] > hierarchy["auroc_tls_all_spots"])
     return "direct" if wins_both else "hierarchy"
 
 
@@ -440,6 +521,55 @@ def calibration_rows(obs: pd.DataFrame, head: str) -> np.ndarray:
     return spots | bulk
 
 
+def calibration_predictions(B, names, obs, head, model, oof_p) -> np.ndarray:
+    """Predictions the calibrator and the decision thresholds are fitted on: out-of-fold where `oof_p` has them,
+    the fitted model's own on the other calibration rows (rows whose hard label the model never fitted on)."""
+    p = np.asarray(oof_p, dtype=float).copy()
+    in_sample = calibration_rows(obs, head) & np.isnan(p)
+    if in_sample.any():
+        p[in_sample] = model.predict_proba(B[in_sample], names)
+    return p
+
+
+def decision_thresholds(obs: pd.DataFrame, head: str, p: np.ndarray, meta: dict) -> dict[str, float]:
+    """{calibration kind: threshold of `p >= t` with the highest F1} for one head, fitted on the calibration rows
+    only: gold train spots and the pathologist-labelled distill bulk rows, never a test or holdout row. Spot rows
+    are weighted back to the natural prevalence (`meta["spot_prior"]`), as the calibrator shifts its prior. A kind
+    that lacks one of the classes gets no threshold."""
+    p = np.asarray(p, dtype=float)
+    rows = calibration_rows(obs, head) & np.isfinite(p)
+    kind = calibration_kind(obs)
+    y = obs[HEAD_LABEL[head]].to_numpy(dtype=float)
+    prior = meta.get("spot_prior", {}).get(head)
+    out = {}
+    for name in np.unique(kind[rows]):
+        fit = rows & (kind == name)
+        if len(np.unique(y[fit])) == 2:
+            out[str(name)] = f1_threshold(y[fit], p[fit], prior_weights(y[fit], prior if name == "spot" else None))
+    return out
+
+
+def deployed_thresholds(B, names, obs: pd.DataFrame, saved: dict, oof: dict, meta: dict) -> dict[str, dict[str, float]]:
+    """{head: {calibration kind: threshold}} of a saved model, on the probabilities it will emit: the calibrated
+    `calibration_predictions` of each head (hierarchy), or the heads derived from the out-of-fold 3-class
+    probabilities (direct). `oof` = {head: out-of-fold predictions of the deployed candidate}."""
+    kind = calibration_kind(obs)
+    heads = {head: np.full(len(obs), np.nan) for head in ("any", "mature")}
+    if saved["form"] == "direct":
+        probs = np.asarray(oof["three"], dtype=float).copy()
+        rows = calibration_rows(obs, "any") | calibration_rows(obs, "mature")
+        in_sample = rows & ~np.isfinite(probs).all(axis=1)
+        if in_sample.any():
+            probs[in_sample] = saved["models"]["three"].predict_proba(B[in_sample], names)
+        heads["any"][rows], heads["mature"][rows] = heads_from_three(probs[rows])
+    else:
+        for head in heads:
+            rows = calibration_rows(obs, head)
+            raw = calibration_predictions(B, names, obs, head, saved["models"][head], oof[head])
+            heads[head][rows] = saved["calibrators"][head].transform(raw[rows], kind[rows])
+    return {head: decision_thresholds(obs, head, p, meta) for head, p in heads.items()}
+
+
 def fit_final(B, names, obs, head, candidate, oof_p, meta, n_panel, n_pair_genes, seed, pseudo: PseudoLabels | None = None):
     """Model refit on all train rows (+ distill rows when pseudo-labels are given); Platt calibrator from
     out-of-fold predictions on train spots and on the gold distill bulk rows that `oof_p` covers (student CV with a
@@ -451,10 +581,7 @@ def fit_final(B, names, obs, head, candidate, oof_p, meta, n_panel, n_pair_genes
     if head == "three":
         return model, None
     cal = calibration_rows(obs, head)
-    p_cal = np.asarray(oof_p, dtype=float).copy()
-    in_sample = cal & np.isnan(p_cal)
-    if in_sample.any():
-        p_cal[in_sample] = model.predict_proba(B[in_sample], names)
+    p_cal = calibration_predictions(B, names, obs, head, model, oof_p)
     labels = obs[HEAD_LABEL[head]].to_numpy(dtype=float)
     prior = meta.get("spot_prior", {}).get(head)
     calibrator = PlattCalibrator().fit(p_cal[cal], labels[cal].astype(int), calibration_kind(obs)[cal],
@@ -566,10 +693,16 @@ def _bootstrap_groups(block: str, obs: pd.DataFrame, mask: np.ndarray) -> np.nda
     return None
 
 
-def evaluate_split(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int = 1000) -> pd.DataFrame:
+def evaluate_split(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int = 1000,
+                   thresholds: dict[str, dict[str, float]] | None = None) -> pd.DataFrame:
     """Metrics per cohort / data block for one split; spot metrics bootstrap whole sections.
-    probs: (n, 3) class probabilities -> heads any + mature and 3-class rows; a 1-D P(TLS) -> head any only."""
+    probs: (n, 3) class probabilities -> heads any + mature and 3-class rows; a 1-D P(TLS) -> head any only.
+    thresholds: {head: {calibration kind: t}} fitted on training rows (`decision_thresholds`) -> F1, precision and
+    recall of every head and, for 3-class rows, of the classes ruled by `decide`. A block that holds a unit whose
+    kind has no threshold (e.g. GeoMx regions) gets no decision metric."""
     probs = np.asarray(probs, dtype=float)
+    thresholds = thresholds or {}
+    kind = calibration_kind(obs)
     if probs.ndim == 1:
         heads, three = [("any", probs)], None
     else:
@@ -580,14 +713,18 @@ def evaluate_split(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int
     sections = obs["section"].to_numpy()
     for head, p in heads:
         scored = scored_rows(obs, head, split)
+        cut = kind_thresholds(kind, thresholds.get(head, {}))
         for block, in_block in blocks:
             mask = scored & in_block
             if mask.sum() < 2:
                 continue
             groups = _bootstrap_groups(block, obs, mask)
             y = obs[HEAD_LABEL[head]].to_numpy(dtype=float)[mask]
-            rows.append({"split": split, "head": head, "block": block, **binary_metrics(y, p[mask], groups, n_boot)})
+            decisions = p[mask] >= cut[mask] if np.isfinite(cut[mask]).all() and np.isfinite(p[mask]).all() else None
+            rows.append({"split": split, "head": head, "block": block,
+                         **binary_metrics(y, p[mask], groups, n_boot, decisions=decisions)})
     if three is not None:
+        labels = decide(three, kind, thresholds)
         y3 = obs["tls_three"].to_numpy(dtype=float)
         known = (obs["split"] == split).to_numpy() & (obs["label_source"] == "pathologist").to_numpy() & ~np.isnan(y3)
         for block, in_block in blocks:
@@ -595,8 +732,9 @@ def evaluate_split(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int
             if mask.sum() < 2 or len(np.unique(y3[mask])) < 2:
                 continue
             groups = _bootstrap_groups(block, obs, mask)
+            decisions = labels[mask] if (labels[mask] >= 0).all() else None
             rows.append({"split": split, "head": "3-class", "block": block,
-                         **multiclass_metrics(y3[mask], three[mask], groups, n_boot)})
+                         **multiclass_metrics(y3[mask], three[mask], groups, n_boot, decisions=decisions)})
     rows += _model_label_rows(obs, heads, split, n_boot)
     spots = (obs["split"] == split).to_numpy() & (obs["unit"] == "spot").to_numpy()
     if spots.any() and obs.loc[spots, "section"].nunique() > 2:
@@ -621,16 +759,19 @@ def _row_sets(obs: pd.DataFrame) -> dict[str, np.ndarray]:
     return {name: keep for name, keep in sets.items() if name == "all" or not keep.all()}
 
 
-def evaluate_variants(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int = 1000) -> pd.DataFrame:
+def evaluate_variants(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: int = 1000,
+                      thresholds: dict[str, dict[str, float]] | None = None) -> pd.DataFrame:
     """`evaluate_split` on every row set (column `rows`) and maturity definition (column `labels`): `condition` =
     the labels of this run, `sfl` = mature is a secondary follicle-like TLS. Under `sfl` only the rows that depend on
-    maturity are reported (heads mature and 3-class), and only when the definition differs from the run's own."""
+    maturity are reported (heads mature and 3-class), and only when the definition differs from the run's own.
+    `thresholds` are passed on to `evaluate_split`: under `sfl` the cuts stay the ones fitted on the run's own
+    training labels, only the labels they are scored against change."""
     probs = np.asarray(probs, dtype=float)
     own = obs["tls_mature"].to_numpy(dtype=float)
     frames = []
     for rows_name, keep in _row_sets(obs).items():
         view, p = obs[keep], probs[keep]
-        frames.append(evaluate_split(view, p, split, n_boot).assign(rows=rows_name, labels="condition"))
+        frames.append(evaluate_split(view, p, split, n_boot, thresholds).assign(rows=rows_name, labels="condition"))
         for labels_name, column in MATURITY_LABELS.items():
             if column not in obs or probs.ndim == 1:
                 continue
@@ -638,7 +779,7 @@ def evaluate_variants(obs: pd.DataFrame, probs: np.ndarray, split: str, n_boot: 
             if np.array_equal(own[keep], other[keep], equal_nan=True):
                 continue
             relabelled = view.assign(tls_mature=other[keep], tls_three=three_class_label(view["tls_any"], other[keep]))
-            table = evaluate_split(relabelled, p, split, n_boot)
+            table = evaluate_split(relabelled, p, split, n_boot, thresholds)
             frames.append(table[table["head"].isin(["mature", "3-class"])].assign(rows=rows_name, labels=labels_name))
     return pd.concat(frames, ignore_index=True)
 

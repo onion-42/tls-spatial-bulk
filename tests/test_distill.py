@@ -100,7 +100,8 @@ def test_run_cv_returns_fold_predictions_on_distill_rows_and_accepts_pseudo_labe
     assert np.isfinite(fold_pred["lgbm|corr"][:, distill]).all() and np.isnan(fold_pred["lgbm|corr"][:, ~distill]).all()
     train_role = (units.obs["role"] == "train").to_numpy()  # out-of-fold predictions cover every train unit
     assert np.isfinite(oof_s["lgbm|corr"][train_role]).all() and np.isnan(oof_s["lgbm|corr"][~train_role]).all()
-    assert table_s["score"].iloc[0] > 0.7
+    assert table_s["auroc_spot"].iloc[0] > 0.7
+    assert table_s["score"].iloc[0] == table_s["f1_spot"].iloc[0]  # the student is ranked by the F1 too
 
 
 def test_run_cv_three_class_returns_probability_matrices():
@@ -126,7 +127,8 @@ def test_compare_forms_scores_hierarchy_and_direct_on_the_same_rows():
     p_mat = np.where(obs["tls_mature"] == 1, 0.9, 0.1)
     direct = np.full((len(obs), 3), 1 / 3)
 
-    table = pipeline.compare_forms(obs, {"hierarchy": pipeline.three_class(p_any, p_mat), "direct": direct})
+    table = pipeline.compare_forms(obs, {"hierarchy": pipeline.three_class(p_any, p_mat), "direct": direct},
+                                   folds=pipeline.patient_folds(obs, 3, 0))
 
     assert list(table["form"]) == ["hierarchy", "direct"]
     assert table.set_index("form").loc["hierarchy", "balanced_accuracy"] == 1.0
@@ -137,11 +139,11 @@ def test_compare_forms_scores_hierarchy_and_direct_on_the_same_rows():
 
 
 def test_choose_form_needs_direct_to_win_on_both_criteria():
-    base = {"n": 10, "balanced_accuracy": 0.5}
-    both = pd.DataFrame([{"form": "hierarchy", "macro_auroc": 0.8, "auroc_tls_all_spots": 0.9, **base},
-                         {"form": "direct", "macro_auroc": 0.9, "auroc_tls_all_spots": 0.95, **base}])
-    one = pd.DataFrame([{"form": "hierarchy", "macro_auroc": 0.8, "auroc_tls_all_spots": 0.9, **base},
-                        {"form": "direct", "macro_auroc": 0.9, "auroc_tls_all_spots": 0.7, **base}])
+    base = {"n": 10, "balanced_accuracy": 0.5, "macro_auroc": 0.8}
+    both = pd.DataFrame([{"form": "hierarchy", "f1_mature_spot": 0.4, "auroc_tls_all_spots": 0.9, **base},
+                         {"form": "direct", "f1_mature_spot": 0.5, "auroc_tls_all_spots": 0.95, **base}])
+    one = pd.DataFrame([{"form": "hierarchy", "f1_mature_spot": 0.4, "auroc_tls_all_spots": 0.9, **base},
+                        {"form": "direct", "f1_mature_spot": 0.5, "auroc_tls_all_spots": 0.7, **base}])
 
     assert pipeline.choose_form(both) == "direct"
     assert pipeline.choose_form(one) == "hierarchy"
@@ -356,3 +358,68 @@ def test_distill_folds_refuse_too_few_patients_instead_of_silently_skipping_the_
 
     with pytest.raises(ValueError, match="distill patients"):
         pipeline.distill_folds(obs, 3, seed=0)
+
+
+# ------------------------------------------------------------------------------ F1 as the selection criterion
+
+
+def test_run_cv_sorts_candidates_by_the_crossfitted_f1():
+    units = _units()
+    B, names, meta = _features(units)
+
+    table, _, _ = pipeline.run_cv(B, names, units.obs, "any", [{"family": "lgbm", "selector": "corr"}], meta,
+                                  n_folds=3, seed=0, n_panel=5, n_pair_genes=2)
+    three, _, _ = pipeline.run_cv(B, names, units.obs, "three", [{"family": "lgbm", "selector": "corr"}], meta,
+                                  n_folds=3, seed=0, n_panel=5, n_pair_genes=2)
+
+    assert table["score"].iloc[0] == table["f1_spot"].iloc[0] and "auroc_spot" in table.columns
+    assert three["score"].iloc[0] == three["f1_mature_spot"].iloc[0] and "macro_auroc" in three.columns
+
+
+def test_compare_forms_with_folds_reports_the_crossfitted_f1_of_the_mature_class():
+    units = _units()
+    obs = units.obs
+    folds = pipeline.patient_folds(obs, 3, 0)
+    p_any = np.where(obs["tls_any"] == 1, 0.9, 0.1)
+    p_mat = np.where(obs["tls_mature"] == 1, 0.9, 0.1)
+    direct = np.full((len(obs), 3), 1 / 3)
+
+    table = pipeline.compare_forms(obs, {"hierarchy": pipeline.three_class(p_any, p_mat), "direct": direct}, folds=folds)
+
+    by_form = table.set_index("form")
+    assert by_form.loc["hierarchy", "f1_mature_spot"] == 1.0
+    assert by_form.loc["direct", "f1_mature_spot"] < 1.0
+    assert pipeline.choose_form(table) == "hierarchy"
+
+
+def test_deployed_thresholds_come_from_calibrated_out_of_fold_predictions():
+    units = _units()
+    B, names, meta = _features(units)
+    obs = units.obs
+    pseudo = _pseudo(obs)
+    saved, oof = {"form": "hierarchy", "models": {}, "calibrators": {}}, {}
+    rng = np.random.default_rng(0)
+    for head in ("any", "mature"):
+        rows = pipeline.train_rows(obs, head)
+        oof[head] = np.full(len(obs), np.nan)
+        y = obs[pipeline.HEAD_LABEL[head]].to_numpy(dtype=float)[rows]
+        oof[head][rows] = np.clip(y * 0.4 + rng.uniform(size=int(rows.sum())) * 0.5, 0.01, 0.99)
+        saved["models"][head], saved["calibrators"][head] = pipeline.fit_final(
+            B, names, obs, head, {"family": "lgbm", "selector": "corr"}, oof[head], meta, 5, 2, 0, pseudo=pseudo)
+
+    thresholds = pipeline.deployed_thresholds(B, names, obs, saved, oof, meta)
+
+    assert set(thresholds) == {"any", "mature"}
+    assert set(thresholds["any"]) == {"spot", "bulk"}
+    assert all(0 < t < 1 for by_kind in thresholds.values() for t in by_kind.values())
+    labels = pipeline.decide(pipeline.predict_three(B, names, obs, saved), pipeline.calibration_kind(obs), thresholds)
+    assert set(np.unique(labels)) <= {0, 1, 2}
+
+
+def test_choose_form_keeps_the_hierarchy_when_the_mature_f1_is_unknown():
+    base = {"n": 10, "balanced_accuracy": 0.5, "macro_auroc": 0.8}
+    nan = pd.DataFrame([{"form": "hierarchy", "f1_mature_spot": np.nan, "auroc_tls_all_spots": 0.9, **base},
+                        {"form": "direct", "f1_mature_spot": np.nan, "auroc_tls_all_spots": 0.95, **base}])
+
+    assert pipeline.choose_form(nan) == "hierarchy"
+    assert pipeline.choose_form(nan.drop(columns="f1_mature_spot")) == "hierarchy"

@@ -38,7 +38,12 @@ def main() -> int:
     log.info("units on test + holdout: %d of %d", int(keep.sum()), units.n_obs)
     # Score the whole table in small chunks (no subset copy of X) and drop X before the bootstraps: the unit table
     # alone is ~7 GB, a subset copy plus the ssGSEA temporaries exhausted 25 GB.
-    scores = {name: score[keep] for name, score in pipeline.baseline_scores(units, meta, chunk=CHUNK).items()}
+    scores = pipeline.baseline_scores(units, meta, chunk=CHUNK)
+    # Decision thresholds behind F1 / precision / recall: fitted on the training rows of the unit table (gold train
+    # spots, pathologist-labelled distill bulk), never on a test or holdout row.
+    thresholds = {name: {"any": pipeline.decision_thresholds(units.obs, "any", score, meta)} for name, score in scores.items()}
+    log.info("thresholds: %s", thresholds)
+    scores = {name: score[keep] for name, score in scores.items()}
     obs = units.obs[keep].copy()
     del units
     tables = []
@@ -47,7 +52,7 @@ def main() -> int:
         tables.append(ours[ours["head"] == "any"].assign(model=OURS, rows="all", labels="condition"))
         for i, (model, score) in enumerate(scores.items(), 1):
             log.info("[%d/%d] %s on %s", i, len(scores), model, split)
-            table = pipeline.evaluate_variants(obs, score, split).assign(model=model)
+            table = pipeline.evaluate_variants(obs, score, split, thresholds=thresholds[model]).assign(model=model)
             if model != "dummy":
                 table[[c for c in BRIER if c in table.columns]] = np.nan
             tables.append(table)

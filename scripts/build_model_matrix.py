@@ -79,8 +79,8 @@ def refresh_readme(readme: Path, body: str) -> None:
 def readme_tables(matrix) -> str:
     codes = list(conditions.CONDITIONS)
     parts = []
-    for title, head, split, block, rows, labels in VIEWS:
-        table = model_matrix.markdown(matrix, head, split, block, rows, labels, conditions=codes)
+    for title, head, split, block, rows, labels, metric in VIEWS:
+        table = model_matrix.markdown(matrix, head, split, block, rows, labels, conditions=codes, metric=metric)
         if len(table.splitlines()) > 2:
             parts.append(f"**{title}** (rows: `{rows}`, labels: `{labels}`)\n\n{table}")
     return "\n\n".join(parts) + "\n"

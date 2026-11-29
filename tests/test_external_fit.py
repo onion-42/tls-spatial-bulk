@@ -68,3 +68,14 @@ def test_fit_groups_run_parallel_to_the_fit_set():
     groups = pipeline.fit_groups(obs, "any", pseudo)
     assert len(groups) == len(X_student) and len(X_teacher) == 4
     assert groups.tolist() == ["a", "a", "b", "b", "x", "y", "z", "x", "y", "z"]
+
+
+def test_command_asks_for_out_of_fold_predictions_only_when_a_path_is_given(tmp_path):
+    scores = [(tmp_path / "a.npy", tmp_path / "pa.npy")]
+
+    plain = external_fit.command(tmp_path / "s.py", tmp_path / "in.npz", scores, timeout=300, cpu_limit=4, seed=7)
+    with_oof = external_fit.command(tmp_path / "s.py", tmp_path / "in.npz", scores, timeout=300, cpu_limit=4, seed=7,
+                                    oof=tmp_path / "oof.npy")
+
+    assert "--oof" not in plain
+    assert with_oof[with_oof.index("--oof") + 1] == str(tmp_path / "oof.npy")

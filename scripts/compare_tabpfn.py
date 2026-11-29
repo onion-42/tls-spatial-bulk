@@ -18,6 +18,13 @@ takes every base column, its internal cross-validation is grouped by patient, an
 Heads any and mature are fitted; the 3-class rows are their product (hierarchy form). Raw head probabilities, no
 calibration: read AUROC / AUPRC (rank-based), not Brier, across models.
 
+F1, precision and recall need a decision threshold. It is fitted on training rows only, per family, role, head and
+unit kind (`family_thresholds`): out-of-fold predictions of the gold train spots (5 folds by patient, the feature
+panel selected inside every fold; LightAutoML: its own cross-validation, grouped by patient) and the
+pathologist-labelled distill bulk rows. No test or holdout row takes part. The thresholds and the predictions behind
+them are saved next to the cache: results/tabpfn/<family>_thresholds.json and <family>_oof.npz. A cache without
+thresholds (made before 2026-11-29) gives a table without the F1 columns.
+
 TabPFN and the soft labels: the distill rows enter as weighted duplicates (`pipeline.fit_set`). `--weights resample`
 (default) turns the weights into row frequencies by a weighted bootstrap of the fit rows; `--weights native` passes
 them to `TabPFNClassifier.fit(sample_weight=...)`, which upstream marks experimental and which raises when the
@@ -36,7 +43,7 @@ The table carries the columns `rows` (all / qc_pass / no_low_depth) and `labels`
 
 Idempotent: the predictions of a finished family are cached in results/tabpfn/<family>.npz and reused on a re-run;
 delete that folder after changing the data, config.yaml or models/tls_model.pkl. The metrics of each family, role and
-split are cached in results/tabpfn/metrics/ (recomputed when the .npz or units.h5ad is newer), so a later step that
+split are cached in results/tabpfn/metrics/*_v2.pkl (recomputed when the .npz or units.h5ad is newer), so a later step that
 rebuilds the table scores only the new families. The bootstrap uses `TLS_N_JOBS` / the Slurm cores (`evaluate.n_jobs`). With `--weights resample` the TabPFN
 fit rows are one weighted bootstrap draw (fixed seed): that noise is not part of the reported intervals.
 Log: results/compare_tabpfn.log. Needs notebooks 01-03 (data/processed, models/tls_model.pkl).
@@ -45,6 +52,7 @@ Log: results/compare_tabpfn.log. Needs notebooks 01-03 (data/processed, models/t
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import pickle
 import sys
@@ -87,6 +95,11 @@ def gpu_peak_gb() -> float:
 
 def cache_file(cache: Path, label: str, weights: str, suffix: str) -> Path:
     return cache / (f"{label}_{weights}{suffix}.npz" if label == "tabpfn" else f"{label}{suffix}.npz")
+
+
+def side_file(path: Path, name: str) -> Path:
+    """A file that belongs to the prediction cache `path`: <stem>_<name> in the same folder."""
+    return path.with_name(f"{path.stem}_{name}")
 
 
 def cached_metrics(path: Path, sources: list[Path], compute) -> pd.DataFrame:
@@ -133,6 +146,50 @@ def fit_family(family, B, names, obs, meta, cfg, selectors, weights, panels, hea
     return out
 
 
+def family_thresholds(family, B, names, obs, meta, cfg, selectors, weights, fitted, own=True) -> tuple[dict, dict]:
+    """Decision thresholds {role: {head: {calibration kind: t}}} of one family and the predictions they are fitted
+    on ({"<role>_<head>": one value per fit unit}). `obs` holds train and distill rows only, so no test or holdout
+    row is in reach. Spots: out-of-fold predictions from the patient folds and the student scheme of the main
+    pipeline (`pipeline.run_cv`: the fold-f student takes the soft labels of the fold-f teacher; the panel is
+    selected inside every fold, while the full student reuses the full teacher's panel). Bulk: the
+    pathologist-labelled distill rows, which a teacher never fits on and a student fits on with soft labels (out
+    of fold when the label penalty is on, else the full student's own predictions, as in `pipeline.fit_final`)."""
+    fc = cfg["features"]
+    cv = dict(n_folds=cfg["split"]["cv_folds"], seed=cfg["split"]["seed"], n_panel=fc["n_panel"], n_pair_genes=fc["n_pair_genes"])
+    distill = pipeline.distill_rows(obs)
+    candidates = {head: {"family": family, "selector": OWN_SELECTOR.get(family, selectors[head]) if own else selectors[head],
+                         "tabpfn_weights": weights} for head in HEADS}
+    name = {head: pipeline.candidate_name(candidate) for head, candidate in candidates.items()}
+    oof, by_fold, final = {}, {}, {}
+    for head in HEADS:
+        _, out, folds = pipeline.run_cv(B, names, obs, head, [candidates[head]], meta, predict_rows=distill, **cv)
+        oof["teacher", head], by_fold[head] = out[name[head]], folds[name[head]]
+        final[head] = np.full(len(obs), np.nan)
+        final[head][distill] = fitted["teacher"][head].predict_proba(B[distill], names)
+    pseudo = pipeline.PseudoLabels(rows=distill, by_fold=by_fold, final=final, label_penalty=pipeline.label_penalty(cfg))
+    for head in HEADS:
+        _, out, _ = pipeline.run_cv(B, names, obs, head, [candidates[head]], meta, pseudo=pseudo, **cv)
+        oof["student", head] = out[name[head]]
+    predictions = {(role, head): pipeline.calibration_predictions(B, names, obs, head, fitted[role][head], oof[role, head])
+                   for role in ROLES for head in HEADS}
+    thresholds = {role: {head: pipeline.decision_thresholds(obs, head, predictions[role, head], meta) for head in HEADS}
+                  for role in ROLES}
+    return thresholds, {f"{role}_{head}": p for (role, head), p in predictions.items()}
+
+
+def units_from_fit_rows(obs: pd.DataFrame, head: str, values: np.ndarray, distill: np.ndarray | None) -> np.ndarray:
+    """Values of the rows of `pipeline.fit_set`, laid back on the units (NaN elsewhere): the train rows come first,
+    then (student, `distill` given) the distill rows once per class. The first copy is read: the copies share
+    features and patient, so a patient-grouped cross-validation predicts them alike."""
+    train = pipeline.train_rows(obs, head)
+    n_train = int(train.sum())
+    out = np.full(len(obs), np.nan)
+    out[train] = values[:n_train]
+    if distill is not None:
+        out[distill] = values[n_train : n_train + int(distill.sum())]
+    return out
+
+
 def write_score_matrix(path: Path, units, rows: np.ndarray, meta: dict, variant: dict) -> list[str]:
     """Base features of the scored units as one .npy file, written chunk by chunk (it does not fit in memory twice)."""
     out, names = None, []
@@ -146,9 +203,14 @@ def write_score_matrix(path: Path, units, rows: np.ndarray, meta: dict, variant:
     return names
 
 
-def lightautoml_scores(units, rows, B, names, obs, meta, cfg, variant, work: Path, timeout: int, cpu_limit: int) -> dict:
-    """{role: (len(rows), 3)} from LightAutoML: teacher and student per head, every base column, grouped by patient.
-    The teacher also scores the distill rows: those predictions are the student's soft labels."""
+def lightautoml_scores(units, rows, B, names, obs, meta, cfg, variant, work: Path, timeout: int,
+                       cpu_limit: int) -> tuple[dict, dict, dict]:
+    """({role: (len(rows), 3)}, thresholds, predictions behind them) from LightAutoML: teacher and student per head,
+    every base column, grouped by patient. The teacher also scores the distill rows: those predictions are the
+    student's soft labels. Thresholds as in `family_thresholds`, with LightAutoML's own out-of-fold predictions of
+    the fit rows (its cross-validation is grouped by patient); the teacher's bulk threshold rests on its
+    predictions of the distill rows, which it never fits on. The student's folds take the soft labels of the full
+    teacher, not of a fold teacher: its out-of-fold predictions are a little optimistic on the train spots."""
     work.mkdir(parents=True, exist_ok=True)
     seed = cfg["split"]["seed"]
     distill = pipeline.distill_rows(obs)
@@ -158,29 +220,40 @@ def lightautoml_scores(units, rows, B, names, obs, meta, cfg, variant, work: Pat
         raise ValueError("fit and score feature columns differ")
     np.save(distill_path, B[distill])
 
-    def run(role: str, head: str, pseudo, scores: list[tuple[Path, Path, int]]) -> list[np.ndarray]:
+    def run(role: str, head: str, pseudo, scores: list[tuple[Path, Path, int]]) -> tuple[list[np.ndarray], np.ndarray]:
         X, y, w = pipeline.fit_set(B, obs, head, pseudo)
         fit_input = external_fit.write_fit_input(work / f"{role}_{head}_in.npz", X, y, w,
                                                  pipeline.fit_groups(obs, head, pseudo), names)
+        oof_path = work / f"{role}_{head}_oof.npy"
         start = time.time()
-        out = external_fit.fit_predict(LIGHTAUTOML_SCRIPT, fit_input, scores, timeout, cpu_limit, seed)
+        out = external_fit.fit_predict(LIGHTAUTOML_SCRIPT, fit_input, scores, timeout, cpu_limit, seed, oof=oof_path)
         log.info("fit lightautoml %s %s: %d rows x %d features, %.0f s", role, head, len(y), X.shape[1], time.time() - start)
         fit_input.unlink()
-        return out
+        oof_rows = external_fit.read_predictions(oof_path, len(y), "the LightAutoML fit logged above")
+        return out, units_from_fit_rows(obs, head, oof_rows, None if pseudo is None else distill)
 
-    p, final = {}, {}
+    p, final, oof = {}, {}, {}
     for head in HEADS:
-        pseudo_p, p["teacher", head] = run("teacher", head, None, [
+        (pseudo_p, p["teacher", head]), oof["teacher", head] = run("teacher", head, None, [
             (distill_path, work / f"teacher_{head}_distill.npy", int(distill.sum())),
             (score_path, work / f"teacher_{head}_score.npy", len(rows))])
         final[head] = np.full(len(obs), np.nan)
         final[head][distill] = pseudo_p
+        oof["teacher", head][distill] = pseudo_p  # the teacher never fits on a distill row
     pseudo = pipeline.PseudoLabels(rows=distill, by_fold={}, final=final, label_penalty=pipeline.label_penalty(cfg))
     for head in HEADS:
-        (p["student", head],) = run("student", head, pseudo, [(score_path, work / f"student_{head}_score.npy", len(rows))])
+        (p["student", head],), oof["student", head] = run("student", head, pseudo, [
+            (score_path, work / f"student_{head}_score.npy", len(rows))])
     for path in (score_path, distill_path):
         path.unlink()
-    return {role: three_class(p[role, "any"], p[role, "mature"]) for role in ROLES}
+    thresholds = {role: {head: pipeline.decision_thresholds(obs, head, oof[role, head], meta) for head in HEADS}
+                  for role in ROLES}
+    for (role, head), values in oof.items():
+        covered = pipeline.calibration_rows(obs, head)
+        log.info("lightautoml %s %s: out-of-fold predictions on %d of %d calibration rows, thresholds %s", role, head,
+                 int(np.isfinite(values[covered]).sum()), int(covered.sum()), thresholds[role][head])
+    scores = {role: three_class(p[role, "any"], p[role, "mature"]) for role in ROLES}
+    return scores, thresholds, {f"{role}_{head}": values for (role, head), values in oof.items()}
 
 
 def score_units(units, rows: np.ndarray, meta: dict, variant: dict, fitted: dict) -> dict[str, np.ndarray]:
@@ -312,12 +385,18 @@ def main() -> int:
             continue
         try:
             if label in EXTERNAL:
-                scores = lightautoml_scores(units, rows, B, names, fit_obs, meta, cfg, variant, cache / "lightautoml_work",
-                                            args.lightautoml_timeout, args.cpu_limit)
+                scores, thresholds, oof = lightautoml_scores(units, rows, B, names, fit_obs, meta, cfg, variant,
+                                                             cache / "lightautoml_work", args.lightautoml_timeout,
+                                                             args.cpu_limit)
             else:
                 fitted = fit_family(FAMILIES[label], B, names, fit_obs, meta, cfg, selectors, args.weights, panels, own=own)
+                thresholds, oof = family_thresholds(FAMILIES[label], B, names, fit_obs, meta, cfg, selectors, args.weights,
+                                                    fitted, own)
                 scores = score_units(units, rows, meta, variant, fitted)
-            np.savez_compressed(path, **scores)
+            log.info("thresholds %s: %s", label, thresholds)
+            np.savez_compressed(side_file(path, "oof.npz"), **oof)
+            side_file(path, "thresholds.json").write_text(json.dumps(thresholds, indent=1), encoding="utf-8")
+            np.savez_compressed(path, **scores)  # last: this file marks the family as done
             done.append(label)
             log.info("[%d/%d] OK %s (peak GPU memory %.1f GB)", i, len(to_fit), label, gpu_peak_gb())
         except Exception:  # one family failing (e.g. GPU out of memory) must not lose the others
@@ -327,11 +406,14 @@ def main() -> int:
     del units, B
 
     probs: dict[tuple[str, str], np.ndarray] = {}
+    cuts: dict[str, dict] = {}  # family -> {role: {head: {kind: threshold}}}; absent for a cache without thresholds
     for label in (*FAMILIES, *EXTERNAL):
         path = cache_file(cache, label, args.weights, suffix)
         if path.exists():
             loaded = np.load(path)
             probs.update({(label, role): loaded[role] for role in ROLES})
+            if side_file(path, "thresholds.json").exists():
+                cuts[label] = json.loads(side_file(path, "thresholds.json").read_text(encoding="utf-8"))
     log.info("families in the table: %s", sorted({label for label, _ in probs}))
     metrics_dir = cache / "metrics"
     units_file = prepare._paths(cfg, ROOT)["processed"] / "units.h5ad"
@@ -342,8 +424,10 @@ def main() -> int:
         source = cache_file(cache, label, args.weights, suffix)
         for split in SPLITS:
             log.info("metrics %s %s on %s", label, role, split)
-            table = cached_metrics(metrics_dir / f"{source.stem}_{role}_{split}_b{args.n_boot}.pkl", [source, units_file],
-                                   lambda p=p, split=split: pipeline.evaluate_variants(obs, p, split, args.n_boot))
+            thresholds = cuts.get(label, {}).get(role)
+            table = cached_metrics(
+                metrics_dir / f"{source.stem}_{role}_{split}_b{args.n_boot}_v2.pkl", [source, units_file],
+                lambda p=p, split=split, thresholds=thresholds: pipeline.evaluate_variants(obs, p, split, args.n_boot, thresholds))
             tables.append(table.assign(model=label, role=role))
     out = pd.concat(tables, ignore_index=True)
     key = ["split", "head", "block", "rows", "labels", "model", "role"]
@@ -353,7 +437,10 @@ def main() -> int:
     out.to_csv(res / f"tabpfn_comparison{suffix}.tsv", sep="\t", index=False)
     plain = out[out["head"].isin(HEADS) & (out["rows"] == "all") & (out["labels"] == "condition")]
     pivot = plain.pivot_table(index=["split", "head", "block"], columns=["role", "model"], values="auroc")
-    log.info("\n%s", pivot.round(3).to_string())
+    log.info("AUROC\n%s", pivot.round(3).to_string())
+    if "f1" in plain:
+        f1 = plain.pivot_table(index=["split", "head", "block"], columns=["role", "model"], values="f1")
+        log.info("F1 (threshold fitted on training rows)\n%s", f1.round(3).to_string())
     if all((label, role) in probs for label in DELTA_FAMILIES for role in ROLES):
         deltas = delta_table(obs, probs, args.n_boot)
         deltas.to_csv(res / f"tabpfn_deltas{suffix}.tsv", sep="\t", index=False)

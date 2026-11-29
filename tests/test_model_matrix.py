@@ -122,8 +122,57 @@ def test_wide_gives_the_same_cells_as_the_markdown_table_as_a_frame():
 
 
 def test_views_name_existing_heads_and_splits():
-    assert {view[1] for view in model_matrix.VIEWS} <= {"any", "mature", "three"}
+    assert {view[1] for view in model_matrix.VIEWS} <= {"any", "mature", "3-class"}
     assert {view[2] for view in model_matrix.VIEWS} <= {"cv", "test", "ood"}
+    assert {view[6] for view in model_matrix.VIEWS} <= {"f1", "auprc", "auroc"}
+    assert model_matrix.VIEWS[0][1] == "3-class" and model_matrix.VIEWS[0][6] == "f1"  # the F1 of mature TLS comes first
+
+
+def test_matrix_carries_the_f1_of_every_head_and_the_cv_f1(tmp_path):
+    res = tmp_path / "results" / "qc_sfl"
+    res.mkdir(parents=True)
+    (res / "config.yaml").write_text("labels: {maturity: sfl}\nqc: {filter_spots: true}\n")
+    pd.DataFrame({"candidate": ["lgbm|shap"], "family": ["lgbm"], "auroc_spot": [0.9], "f1_spot": [0.41],
+                  "precision_spot": [0.3], "recall_spot": [0.6], "f1_all_positive_spot": [0.2], "score": [0.41]}).to_csv(res / "cv_stage_b_mature.tsv", sep="\t", index=False)
+    base = {"split": "ood", "block": "visium:spots", "rows": "all", "labels": "condition"}
+    pd.DataFrame([
+        {**base, "head": "mature", "n": 100, "n_pos": 10, "auroc": 0.8, "auroc_lo": 0.7, "auroc_hi": 0.9, "auprc": 0.3,
+         "auprc_lo": 0.2, "auprc_hi": 0.4, "f1": 0.5, "f1_lo": 0.4, "f1_hi": 0.6, "precision": 0.45, "recall": 0.55,
+         "f1_all_positive": 0.18},
+        {**base, "head": "3-class", "n_none": 80, "n_immature": 12, "n_mature": 8, "macro_auroc": 0.75, "macro_auroc_lo": 0.7,
+         "macro_auroc_hi": 0.8, "f1_mature": 0.25, "f1_mature_lo": 0.1, "f1_mature_hi": 0.4, "precision_mature": 0.2,
+         "recall_mature": 0.33, "f1_mature_all_positive": 0.15, "macro_f1": 0.5, "weighted_f1": 0.9},
+    ]).to_csv(res / "ood_metrics_variants.tsv", sep="\t", index=False)
+
+    table = model_matrix.condition_rows(res, "qc_sfl")
+
+    assert list(table.columns) == model_matrix.COLUMNS
+    rows = table[(table["rows"] == "all") & (table["labels"] == "condition")].set_index(["model", "head"])
+    mature, three, cv = rows.loc[("deployed", "mature")], rows.loc[("deployed", "3-class")], rows.loc[("cv: lgbm|shap", "mature")]
+    assert (mature["f1"], mature["f1_lo"], mature["f1_hi"], mature["f1_all_positive"], mature["auprc"]) == (0.5, 0.4, 0.6, 0.18, 0.3)
+    # the 3-class head reports the F1 of the mature class, next to its macro and weighted F1
+    assert (three["f1"], three["f1_lo"], three["precision"], three["recall"], three["f1_all_positive"]) == (0.25, 0.1, 0.2, 0.33, 0.15)
+    assert (three["macro_f1"], three["weighted_f1"], three["auroc"], three["n_pos"]) == (0.5, 0.9, 0.75, 8)
+    assert (cv["f1"], cv["precision"], cv["recall"], cv["auroc"]) == (0.41, 0.3, 0.6, 0.9) and np.isnan(cv["f1_lo"])
+    assert cv["f1_all_positive"] == 0.2  # the CV F1 tables get their reference row too
+
+
+def test_wide_shows_the_chosen_metric_and_the_all_positive_level_for_f1():
+    row = {"head": "mature", "split": "ood", "block": "b", "rows": "all", "labels": "condition", "n": 50, "n_pos": 5,
+           "auroc": 0.7, "auroc_lo": 0.6, "auroc_hi": 0.8, "f1_all_positive": 0.18}
+    table = pd.DataFrame([{**row, "condition": "qc", "model": "deployed", "f1": 0.5, "f1_lo": 0.4, "f1_hi": 0.6},
+                          {**row, "condition": "qc", "model": "dummy", "f1": np.nan, "f1_lo": np.nan, "f1_hi": np.nan}])
+
+    f1 = model_matrix.wide(table, head="mature", split="ood", block="b", conditions=["qc"], metric="f1")
+    auroc = model_matrix.wide(table, head="mature", split="ood", block="b", conditions=["qc"])
+
+    assert f1.to_dict("records") == [{"model": model_matrix.ALL_POSITIVE, "qc": "0.180"},
+                                     {"model": "deployed", "qc": "0.500 [0.400, 0.600]"}, {"model": "dummy", "qc": "—"}]
+    assert auroc.to_dict("records")[0] == {"model": "deployed", "qc": "0.700 [0.600, 0.800]"}
+    # a matrix written before the F1 columns existed gives an empty F1 view, not an error
+    old = model_matrix.wide(table.drop(columns=["f1", "f1_lo", "f1_hi", "f1_all_positive"]), head="mature", split="ood",
+                            block="b", conditions=["qc"], metric="f1")
+    assert set(old["qc"]) == {"—"}
 
 
 def test_a_condition_folder_without_result_files_gives_no_rows(tmp_path):

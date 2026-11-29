@@ -227,7 +227,10 @@ thresholds, one per head and unit kind (spots, bulk). A threshold is the cut wit
 out-of-fold predictions of the Visium train spots (weighted back to their natural prevalence) and the
 pathologist-labelled TCGA distill samples. Test and holdout rows never move it. The 3-class answer: no TLS below the
 `any` threshold, else mature at or above the `mature` threshold, else immature. Candidates in cross-validation are
-ranked by this F1 with model and threshold both out of fold (`f1_spot`; before 2026-11-29 by AUROC). Every F1 table
+ranked by this F1 with model and threshold both out of fold (before 2026-11-29 by AUROC): head `any` by its own F1
+(`f1_spot`), head `mature` by the F1 of mature TLS among all train spots, combined with the chosen head `any`
+(`f1_mature_spot`). The own F1 of head `mature` hardly separates candidates: about a third of the TLS spots is
+mature, so calling every TLS mature already scores about 0.52. Every F1 table
 opens with the row `every unit called positive`: the F1 a model gets for free in that block. Compare F1 values inside
 one table only. `weighted_f1` is dominated by the largest class (no TLS) and stays high for a model that finds no
 mature TLS; GeoMx regions have no training rows, hence no threshold and no F1.

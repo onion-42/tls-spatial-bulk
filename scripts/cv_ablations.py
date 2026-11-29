@@ -16,8 +16,9 @@ condition `qc_sfl_feat` has `cv_stage_a.tsv` (step `train`).
    folds of the same row set, against the labels the row is scored with (`evaluate.crossfit_decisions`): every
    row gets its best cut for the target, none sees the label of a unit it cuts.
 2. New features (`cv_feature_ablation.tsv`), heads any and mature (labels sfl): none / gc / hvg / both.
-   Columns: the CV scores of `pipeline.run_cv` (`f1_spot` = the selection score, model and threshold out of
-   fold, at the natural spot prevalence; `auroc_spot`) with 95 % CIs (patients resampled).
+   Columns: the CV scores of `pipeline.run_cv` (`f1_spot`, model and threshold out of fold, at the natural spot
+   prevalence; `auroc_spot`) with 95 % CIs (patients resampled). Head mature also carries `f1_mature_spot`, its
+   selection score: the F1 of mature TLS among all train spots, combined with the head-any P(TLS) of the variant.
 
 Every feature set is a column subset of the unit table of `qc_sfl_feat`; signature scores are computed once on its
 gene set, so `none` approximates the condition `qc_sfl` (it is not a separate prepare run).
@@ -142,9 +143,11 @@ def feature_table(B, names, obs, meta, cv, columns: dict[str, np.ndarray]) -> pd
     for variant in ablation.VARIANTS:
         keep = columns[variant]
         Bf, names_f = B[:, keep], [n for n, k in zip(names, keep) if k]
-        for head in ("any", "mature"):
+        p_tls = None
+        for head in ("any", "mature"):  # `any` first: its P(TLS) scores `mature` as part of the 3-class answer
             log.info("feature CV: %s, head %s, %d columns", variant, head, int(keep.sum()))
-            table, oof, _ = pipeline.run_cv(Bf, names_f, view, head, [CANDIDATE], meta, **cv)
+            table, oof, _ = pipeline.run_cv(Bf, names_f, view, head, [CANDIDATE], meta, p_tls=p_tls, **cv)
+            p_tls = oof[name] if head == "any" else p_tls
             rows.append({"features": variant, "head": head, "columns": int(keep.sum()),
                          "genes": int(sum(n.startswith("gene:") for n in names_f)),
                          **table.iloc[0].drop(["family", "selector"]).to_dict(),

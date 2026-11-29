@@ -423,3 +423,25 @@ def test_choose_form_keeps_the_hierarchy_when_the_mature_f1_is_unknown():
 
     assert pipeline.choose_form(nan) == "hierarchy"
     assert pipeline.choose_form(nan.drop(columns="f1_mature_spot")) == "hierarchy"
+
+
+def test_run_cv_ranks_the_mature_head_by_the_f1_of_mature_among_all_spots():
+    units = _units()
+    B, names, meta = _features(units)
+    obs = units.obs
+    cv = dict(n_folds=3, seed=0, n_panel=5, n_pair_genes=2)
+    candidate = [{"family": "lgbm", "selector": "corr"}]
+    _, oof_any, _ = pipeline.run_cv(B, names, obs, "any", candidate, meta, **cv)
+    p_tls = oof_any["lgbm|corr"]
+
+    own, oof_mature, _ = pipeline.run_cv(B, names, obs, "mature", candidate, meta, **cv)
+    table, _, _ = pipeline.run_cv(B, names, obs, "mature", candidate, meta, p_tls=p_tls, **cv)
+
+    row = table.iloc[0]
+    expected = pipeline.crossfit_three_scores(obs, pipeline.three_class(p_tls, oof_mature["lgbm|corr"]),
+                                              pipeline.patient_folds(obs, 3, 0), meta.get("spot_prior"))
+    # the mature head is ranked as part of the 3-class answer: mature against every other spot
+    assert row["score"] == row["f1_mature_spot"] == expected["f1_mature_spot"]
+    assert row["f1_mature_all_positive_spot"] == expected["f1_mature_all_positive_spot"]
+    # its own F1 (mature against immature among the TLS spots) stays in the table
+    assert row["f1_spot"] == own["f1_spot"].iloc[0] and own["score"].iloc[0] == own["f1_spot"].iloc[0]

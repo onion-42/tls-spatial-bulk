@@ -405,12 +405,15 @@ def oof_scores_three(obs: pd.DataFrame, probs: np.ndarray, mask: np.ndarray, fol
 
 
 def run_cv(B, names, obs, head, candidates, meta, n_folds, seed, n_panel, n_pair_genes, prev_excluded=(),
-           predict_rows: np.ndarray | None = None, pseudo: PseudoLabels | None = None):
+           predict_rows: np.ndarray | None = None, pseudo: PseudoLabels | None = None, p_tls: np.ndarray | None = None):
     """Grouped CV over train patients.
 
     Returns (table sorted by score, {candidate: out-of-fold p}, {candidate: fold predictions}). The score is an F1
     with thresholds fitted out of fold (`oof_scores`, `oof_scores_three`), at the natural spot prevalence
-    `meta["spot_prior"]`. `predict_rows`
+    `meta["spot_prior"]`. With `p_tls` (out-of-fold P(TLS) of the chosen `any` head, same folds) the `mature` head
+    is ranked by the F1 of mature TLS among all train spots (`f1_mature_spot`, `crossfit_three_scores` of the
+    hierarchy): among the TLS spots about a third is mature, so its own F1 is close to that of calling every TLS
+    mature and hardly separates the candidates. `predict_rows`
     (e.g. the distill rows) are scored by every fold model -> fold predictions of shape (n_folds, n[, 3]), NaN
     elsewhere; None when not requested. `pseudo` adds the distill rows to every fold's fit set (student CV)."""
     rows = train_rows(obs, head)
@@ -450,6 +453,10 @@ def run_cv(B, names, obs, head, candidates, meta, n_folds, seed, n_panel, n_pair
         oof[name], fold_pred[name] = p, fp
         scores = (oof_scores_three(obs, p, rows, folds_all, priors) if head == "three"
                   else oof_scores(obs, head, p, rows, prev_excluded, folds_all, priors.get(head)))
+        if head == "mature" and p_tls is not None:
+            scores.update(crossfit_three_scores(obs, three_class(p_tls, p), folds_all, priors))
+            if np.isfinite(scores["f1_mature_spot"]):
+                scores["score"] = scores["f1_mature_spot"]
         row = {"candidate": name, **candidate, **scores, "seconds": round(time.time() - start, 1)}
         log.info("CV %s %s: %s", head, name, {k: round(v, 3) for k, v in row.items() if isinstance(v, float)})
         table.append(row)

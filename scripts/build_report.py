@@ -211,7 +211,25 @@ def conditions_section() -> str:
 
     matrix = tsv(path)
     summary = RES / "condition_summary.tsv"
-    parts = ["""<p>Five training conditions; each changes one thing against the previous one (spot QC, maturity = SFL,
+    parts = ["""<h3>What the matrix shows</h3>
+<ul class=findings>
+<li><b>Head <code>any</code> transfers.</b> Holdout spots: AUROC 0.92–0.95 for every family; best F1 TabPFN teacher
+0.30–0.32. <code>lgbm</code>, TabPFN and LightAutoML beat the best published signature (Cabrita, F1 0.21–0.23),
+<code>logreg</code> is level with it, <code>pca_logreg</code> below it.</li>
+<li><b>Mature TLS among all spots does not transfer as a decision.</b> Head <code>mature</code> AUROC on holdout
+spots 0.63–0.74, but the F1 of mature TLS among all holdout spots stays at 0.01–0.07: mature TLS are about 0.08 % of
+the holdout spots, far rarer than in training, so the training threshold lands in the wrong place.</li>
+<li><b>The GC gene set without training</b> (thresholds from training rows like every model) scores 0.070–0.078 there
+and matches or beats every trained model; only the LightAutoML student of <code>qc_sfl_feat_pen</code> comes close
+(0.073).</li>
+<li><b>Bulk.</b> The <code>mature</code> thresholds fitted on the distill samples are very small (the probability scale
+shifts from spots to bulk); many models reach exactly the F1 of <code>every unit called positive</code>, i.e. they
+call every sample mature. The hard-label penalty is the one condition that lifts the students on bulk consistently
+(head <code>any</code> AUROC, e.g. <code>lgbm</code> 0.648 → 0.703, TabPFN 0.693 → 0.724; intervals touch).</li>
+<li><b>On spots</b> spot QC, SFL labels, new features and the penalty change the numbers by less than their
+confidence intervals.</li>
+</ul>
+<p>Five training conditions; each changes one thing against the previous one (spot QC, maturity = SFL,
 germinal-centre gene set + 500 robust highly variable genes, hard-label penalty in distillation). Cells: the metric
 named in the title [95% CI]; — = not evaluated. The F1 of mature TLS is the main metric and comes first. Every F1 uses a
 decision threshold fitted on training rows only (out-of-fold predictions of the train spots, pathologist-labelled
@@ -260,6 +278,13 @@ split) and checked once on locked holdout cohorts: CPTAC-PAAD, CPTAC-ccRCC, Inte
 on spot and bulk labels together, no maturity output) was frozen and scored in 2,689 patients treated with immune
 checkpoint inhibitors (ICI); that analysis was not repeated.</p>
 <ul class=findings>
+<li><b>Mature TLS as a decision does not transfer (main metric, 2026-11-30).</b> Five training conditions, every
+model family retrained and selected by F1, thresholds fitted on training rows only. On holdout spots the F1 of mature
+TLS among all spots is 0.01–0.07 for every trained model, while the ranking is fair (head <code>mature</code> AUROC
+up to about 0.73). The germinal-centre gene set without training (<code>GC_maturity</code>) scores 0.070–0.078 and
+matches or beats every trained model. Mature TLS are about 0.08 % of the holdout spots, far rarer than in training,
+so a threshold fitted on training rows lands in the wrong place (likely). See <a href="#conditions">Models ×
+conditions</a>.</li>
 <li><b>Spots work.</b> Held-out Visium patients: AUROC {ci(*test[(test['head']=='any')&(test['block']=='visium:spots')][['auroc','auroc_lo','auroc_hi']].iloc[0])}.
 Holdout Visium (two new cohorts, one of them breast on a new chemistry): {block_ci(ood, 'visium:spots')}.</li>
 <li><b>Maturity.</b> Among TLS, mature vs immature separates weakly: P(mature | TLS) AUROC
@@ -448,6 +473,17 @@ segments) entered as a new unit kind. GSE271255 was first planned as a training 
 ROI calibrator) and was held out instead because its panel covers only 41 % of the model genes; single-cell
 pseudo-bulks were skipped. The training set, the gene list and the saved model did not change (asserted in
 notebook 02), so only notebooks 02 and 04 were re-run.</li>
+<li><b>Five training conditions</b> as ablations, each changing one thing: <code>base</code> (no spot QC, legacy
+maturity labels), <code>qc</code> (spot QC), <code>qc_sfl</code> (mature = secondary follicle only),
+<code>qc_sfl_feat</code> (germinal-centre gene set + 500 robust highly variable genes), <code>qc_sfl_feat_pen</code>
+(hard-label penalty in distillation). TabPFN and LightAutoML joined the model families.</li>
+<li><b>F1 became the main metric (2026-11-29).</b> Every model gets decision thresholds fitted on training rows only;
+cross-validation picks head <code>mature</code> by the F1 of mature TLS among all train spots, not by AUROC. The
+elastic net was repaired (its SGD step diverged; adaptive step now). All five conditions were retrained. The
+first-release model (<code>saved_v1</code>) left the comparison: it needs genes the current panel drops. The
+germinal-centre gene set entered as a reference without training.</li>
+<li><b>Result:</b> TLS detection transfers to the holdout, the mature-TLS decision does not; the untrained GC gene set
+is as good as any model there.</li>
 </ol>"""),
 
         "model": ("Model results", f"""
@@ -483,6 +519,8 @@ Raw head probabilities (AUROC is rank-based, calibration does not matter), boots
 {figure("04_spot_maps.png", "Held-out Visium sections: expert 3-class label, predicted P(TLS) (one colour scale, capped at the 99th percentile of the shown spots) and the argmax class call.")}
 {figure("04_spot_maps_ood.png", "The same on four holdout sections: GSE273952 P_16 and breast P22 / P26 carry mature TLS, breast P17 lymphoid aggregates only.")}"""),
 
+        "conditions": ("Models × conditions", conditions_section()),
+
         "ici": ("Immunotherapy cohorts", f"""
 {table(coverage, "Patients per diagnosis and endpoint coverage")}
 {table(ici_cohorts, "Studies and cohorts")}
@@ -516,13 +554,15 @@ largely the same IMvigor210 patients, so these are not independent confirmations
 {figure("05_added_value_chem.png", "Comparisons a and b, all patients.")}
 {figure("05_added_value_tmb_pdl1_chem.png", "Comparisons c–e, TMB-high + PD-L1 subset.")}"""),
 
-        "conditions": ("Models × conditions", conditions_section()),
-
         "limits": ("Limitations", """
 <ul>
 <li>Bulk within one cohort is weak (AUROC about 0.55–0.65 for every model family, signatures included); bulk
 probabilities over-call TLS on a new cohort, so use the ranking there.</li>
-<li>No maturity output: the maturity head showed no signal.</li>
+<li>Maturity: mature TLS are ranked fairly, but the F1 decision does not transfer to the holdout (threshold fitted on
+training prevalence); the untrained GC gene set is as good as any model. Test spots hold few mature TLS, so the lower
+bound of their F1 intervals is 0.</li>
+<li>Out-of-fold predictions of the LightAutoML student are slightly optimistic (its folds get pseudo-labels of the
+full teacher); this moves only its threshold, not the test and holdout rows.</li>
 <li>For immunotherapy outcome the model is at best equal to the 12-chemokine signature.</li>
 <li>Bootstrap uses 20 replicates: intervals are rough and occasionally do not contain the point estimate.</li>
 <li>No correction for multiplicity across diagnoses × endpoints × comparisons; the interaction finding is a hypothesis.</li>

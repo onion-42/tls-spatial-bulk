@@ -1,0 +1,6 @@
+condition	filter_spots	maturity	gc_signature	n_hvg	label_penalty	genes	new_hvg_genes	signatures
+base	False	legacy	False	0	0.0	5054	0	30
+qc	True	legacy	False	0	0.0	5054	0	30
+qc_sfl	True	sfl	False	0	0.0	5054	0	30
+qc_sfl_feat	True	sfl	True	500	0.0	5140	85	31
+qc_sfl_feat_pen	True	sfl	True	500	1.0	5140	85	31
